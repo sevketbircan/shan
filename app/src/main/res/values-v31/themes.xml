@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Shan.Splash" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/shan_splash_bg</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/transparent_splash_icon</item>
+        <item name="android:windowSplashScreenBackground">@color/shan_splash_bg</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/transparent_splash_icon</item>
+        <item name="postSplashScreenTheme">@style/Theme.Shan</item>
+    </style>
+</resources>

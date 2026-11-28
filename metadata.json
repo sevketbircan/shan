@@ -1,0 +1,6 @@
+{
+  "name": "Shan",
+  "description": "Yalnızca 2 kişiye özel uçtan uca şifreli sohbet ve sesli/görüntülü arama uygulaması",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
