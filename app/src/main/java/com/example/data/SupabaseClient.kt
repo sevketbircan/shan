@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -24,6 +25,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -50,7 +52,19 @@ sealed interface RealtimeEvent {
   data class TypingBroadcast(val senderCode: String, val isTyping: Boolean) : RealtimeEvent
   data class ChatCleared(val senderCode: String) : RealtimeEvent
   data class LoveHeartsBroadcast(val senderCode: String, val nonce: String) : RealtimeEvent
+  data class MessageReceiptBroadcast(
+    val senderCode: String,
+    val messageIds: List<String>,
+    val receiptType: String,
+    val timestampMillis: Long,
+  ) : RealtimeEvent
 }
+
+@Serializable
+private data class MessageReactionsSnapshot(
+  val id: String,
+  val reactions: Map<String, String> = emptyMap(),
+)
 
 class SupabaseClient {
   private val json = Json {
@@ -266,6 +280,25 @@ class SupabaseClient {
               val nonce = bPayload["nonce"]?.jsonPrimitive?.content ?: ""
               _events.tryEmit(RealtimeEvent.LoveHeartsBroadcast(sender, nonce))
             }
+            "message_receipt" -> {
+              val sender = bPayload["sender_code"]?.jsonPrimitive?.content ?: return
+              val receiptType = bPayload["receipt_type"]?.jsonPrimitive?.content ?: return
+              val ts = bPayload["timestamp_millis"]?.jsonPrimitive?.content?.toLongOrNull()
+                ?: System.currentTimeMillis()
+              val ids = bPayload["message_ids"]?.jsonArray?.mapNotNull { el ->
+                el.jsonPrimitive.content.takeIf { it.isNotBlank() }
+              }.orEmpty()
+              if (ids.isNotEmpty()) {
+                _events.tryEmit(
+                  RealtimeEvent.MessageReceiptBroadcast(
+                    senderCode = sender,
+                    messageIds = ids,
+                    receiptType = receiptType,
+                    timestampMillis = ts,
+                  ),
+                )
+              }
+            }
           }
         }
       }
@@ -319,6 +352,35 @@ class SupabaseClient {
         putJsonObject("payload") {
           put("sender_code", senderCode)
           put("nonce", nonce)
+        }
+      }
+    }
+    ws.send(json.encodeToString(msg))
+  }
+
+  fun broadcastMessageReceipts(
+    senderCode: String,
+    messageIds: List<String>,
+    receiptType: String,
+    timestampMillis: Long,
+  ) {
+    if (messageIds.isEmpty()) return
+    val ws = webSocket ?: return
+    val msg = buildJsonObject {
+      put("topic", "realtime:shan-sync")
+      put("event", "broadcast")
+      put("ref", refCounter.getAndIncrement().toString())
+      putJsonObject("payload") {
+        put("type", "broadcast")
+        put("event", "message_receipt")
+        putJsonObject("payload") {
+          put("sender_code", senderCode)
+          put("receipt_type", receiptType)
+          put("timestamp_millis", timestampMillis)
+          put(
+            "message_ids",
+            JsonArray(messageIds.map { JsonPrimitive(it) }),
+          )
         }
       }
     }
@@ -469,6 +531,43 @@ class SupabaseClient {
         Unit
       }
     }
+
+  suspend fun persistMessageReceipts(
+    messageIds: List<String>,
+    deliveredAtMillis: Long?,
+    readAtMillis: Long?,
+  ): Result<Unit> = withContext(Dispatchers.IO) {
+    if (!isConfigured || messageIds.isEmpty()) return@withContext Result.success(Unit)
+    runCatching {
+      messageIds.distinct().chunked(25).forEach { batch ->
+        val raw = executeRest(
+          method = "GET",
+          path = "/rest/v1/shan_messages?id=in.(${batch.joinToString(",")})&select=id,reactions",
+        )
+        val snapshots = json.decodeFromString<List<MessageReactionsSnapshot>>(raw)
+        snapshots.forEach { snap ->
+          val merged = MessageReceiptCodec.mergeReceipts(
+            existingWire = snap.reactions,
+            deliveredAtMillis = deliveredAtMillis,
+            readAtMillis = readAtMillis,
+          )
+          if (merged != snap.reactions) {
+            val body = buildJsonObject {
+              putJsonObject("reactions") {
+                merged.forEach { (k, v) -> put(k, v) }
+              }
+            }
+            executeRest(
+              method = "PATCH",
+              path = "/rest/v1/shan_messages?id=eq.${snap.id}",
+              jsonBody = json.encodeToString(body),
+              prefer = "return=minimal",
+            )
+          }
+        }
+      }
+    }
+  }
 
   suspend fun softDeleteMessage(messageId: String): Result<Unit> =
     withContext(Dispatchers.IO) {

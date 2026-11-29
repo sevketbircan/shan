@@ -37,3 +37,6 @@ val ShanBubbleIncomingLight = Color(0xFFFFFFFF)
 val ShanErrorRed = Color(0xFFEF4444)
 val ShanErrorContainerDark = Color(0xFF45151B)
 val ShanErrorContainerLight = Color(0xFFFEE2E2)
+
+val ShanTickReadDark = Color(0xFF38BDF8)
+val ShanTickReadLight = Color(0xFF0284C7)

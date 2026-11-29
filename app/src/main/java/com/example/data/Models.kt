@@ -8,13 +8,26 @@ enum class MessageType(val wire: String) {
   IMAGE("image"),
   VIDEO("video"),
   AUDIO("audio"),
-  FILE("file");
+  FILE("file"),
+  LOCATION("location");
 
   companion object {
     fun fromWire(value: String): MessageType =
       entries.firstOrNull { it.wire.equals(value, ignoreCase = true) } ?: TEXT
   }
 }
+
+@Serializable
+data class LocationPayload(
+  val latitude: Double,
+  val longitude: Double,
+  val address: String = "",
+  val accuracyMeters: Float? = null,
+  val isLive: Boolean = false,
+  val liveExpiresAtMillis: Long? = null,
+  val updatedAtMillis: Long = 0L,
+  val isStopped: Boolean = false,
+)
 
 @Serializable
 data class MediaMetadata(
@@ -104,12 +117,70 @@ data class ChatMessage(
   val isViewOnceOpened: Boolean = false,
   val reactions: Map<String, String> = emptyMap(),
   val mediaMeta: MediaMetadata? = null,
+  val locationPayload: LocationPayload? = null,
+  val deliveredAtMillis: Long? = null,
+  val readAtMillis: Long? = null,
   val createdAtMillis: Long,
   val expiresAtMillis: Long,
   val isLocalPending: Boolean = false,
 ) {
   val isViewOnce: Boolean
     get() = mediaMeta?.isViewOnce == true || isViewOnceOpened
+}
+
+object MessageReceiptCodec {
+  const val KEY_DELIVERED_AT = "__shan_delivered_at"
+  const val KEY_READ_AT = "__shan_read_at"
+
+  fun extractReadAtMillis(rawReactions: Map<String, String>): Long? =
+    rawReactions[KEY_READ_AT]?.toLongOrNull()
+
+  fun extractDeliveredAtMillis(rawReactions: Map<String, String>): Long? {
+    val delivered = rawReactions[KEY_DELIVERED_AT]?.toLongOrNull()
+    val read = extractReadAtMillis(rawReactions)
+    return delivered ?: read
+  }
+
+  fun extractUserReactions(rawReactions: Map<String, String>): Map<String, String> =
+    rawReactions.filterKeys { !it.startsWith("__shan_") }
+
+  fun encodeWireReactions(
+    userReactions: Map<String, String>,
+    deliveredAtMillis: Long?,
+    readAtMillis: Long?,
+  ): Map<String, String> = buildMap {
+    userReactions.forEach { (k, v) ->
+      if (!k.startsWith("__shan_")) {
+        put(k, v)
+      }
+    }
+    val effectiveDelivered = deliveredAtMillis ?: readAtMillis
+    if (effectiveDelivered != null) {
+      put(KEY_DELIVERED_AT, effectiveDelivered.toString())
+    }
+    if (readAtMillis != null) {
+      put(KEY_READ_AT, readAtMillis.toString())
+    }
+  }
+
+  fun mergeReceipts(
+    existingWire: Map<String, String>,
+    deliveredAtMillis: Long?,
+    readAtMillis: Long?,
+  ): Map<String, String> {
+    val merged = existingWire.toMutableMap()
+    val existingDelivered = merged[KEY_DELIVERED_AT]?.toLongOrNull()
+    val existingRead = merged[KEY_READ_AT]?.toLongOrNull()
+    val nextDelivered = existingDelivered ?: deliveredAtMillis ?: readAtMillis
+    val nextRead = existingRead ?: readAtMillis
+    if (nextDelivered != null) {
+      merged[KEY_DELIVERED_AT] = nextDelivered.toString()
+    }
+    if (nextRead != null) {
+      merged[KEY_READ_AT] = nextRead.toString()
+    }
+    return merged
+  }
 }
 
 data class PeerPresence(

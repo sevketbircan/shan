@@ -5,8 +5,11 @@ import com.example.crypto.Base64Codec
 import com.example.crypto.P256Ec
 import com.example.crypto.ShanCrypto
 import com.example.data.InMemoryMediaVault
+import com.example.data.LocationPayload
 import com.example.data.MediaMetadata
+import com.example.data.MessageReceiptCodec
 import com.example.data.MessageType
+import com.example.location.ShanLocationManager
 import com.example.ui.theme.ChatThemePreset
 import com.example.ui.theme.ChatWallpaperStyle
 import kotlinx.serialization.encodeToString
@@ -148,5 +151,57 @@ class ExampleUnitTest {
     val decoded = Json.decodeFromString<MediaMetadata>(encoded)
     assertTrue(decoded.isViewOnce)
     assertEquals("gizli_foto.jpg", decoded.fileName)
+  }
+
+  @Test
+  fun `location payload serialization and slippy tile bounds work accurately`() {
+    val payload = LocationPayload(
+      latitude = 41.0082,
+      longitude = 28.9784,
+      address = "Sultanahmet, Fatih, İstanbul",
+      accuracyMeters = 12.5f,
+      isLive = true,
+      liveExpiresAtMillis = 1_800_000_000_000L,
+      updatedAtMillis = 1_799_999_100_000L,
+      isStopped = false,
+    )
+    val encoded = Json.encodeToString(payload)
+    val decoded = Json.decodeFromString<LocationPayload>(encoded)
+    assertEquals(41.0082, decoded.latitude, 1e-6)
+    assertEquals(28.9784, decoded.longitude, 1e-6)
+    assertEquals("Sultanahmet, Fatih, İstanbul", decoded.address)
+    assertTrue(decoded.isLive)
+
+    val (tileX, tileY, frac) = ShanLocationManager.computeSlippyTile(41.0082, 28.9784, zoom = 16)
+    val maxTile = (1 shl 16) - 1
+    assertTrue(tileX in 0..maxTile)
+    assertTrue(tileY in 0..maxTile)
+    assertTrue(frac.first in 0.05f..0.95f)
+    assertTrue(frac.second in 0.05f..0.95f)
+  }
+
+  @Test
+  fun `message receipt codec separates user reactions from delivery and read timestamps`() {
+    val wire = MessageReceiptCodec.encodeWireReactions(
+      userReactions = mapOf("20ss504" to "❤️"),
+      deliveredAtMillis = 1_700_000_001_000L,
+      readAtMillis = null,
+    )
+    assertEquals(mapOf("20ss504" to "❤️"), MessageReceiptCodec.extractUserReactions(wire))
+    assertEquals(1_700_000_001_000L, MessageReceiptCodec.extractDeliveredAtMillis(wire))
+    assertNull(MessageReceiptCodec.extractReadAtMillis(wire))
+
+    val mergedWithReactionAndRead = MessageReceiptCodec.mergeReceipts(
+      existingWire = wire + ("20bs230" to "👍"),
+      deliveredAtMillis = 1_700_000_002_000L,
+      readAtMillis = 1_700_000_005_000L,
+    )
+    assertEquals(
+      mapOf("20ss504" to "❤️", "20bs230" to "👍"),
+      MessageReceiptCodec.extractUserReactions(mergedWithReactionAndRead),
+    )
+    // Original earlier delivered timestamp is preserved, read timestamp is added
+    assertEquals(1_700_000_001_000L, MessageReceiptCodec.extractDeliveredAtMillis(mergedWithReactionAndRead))
+    assertEquals(1_700_000_005_000L, MessageReceiptCodec.extractReadAtMillis(mergedWithReactionAndRead))
   }
 }

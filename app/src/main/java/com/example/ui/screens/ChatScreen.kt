@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -51,16 +52,20 @@ import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Done
+import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.AlertDialog
@@ -97,6 +102,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -123,9 +129,13 @@ import com.example.data.InMemoryMediaVault
 import com.example.data.MediaLoadState
 import com.example.data.MessageType
 import com.example.data.PeerPresence
+import com.example.location.ShanLocationManager
+import com.example.notifications.ShanNotificationHelper
 import com.example.ui.PendingMediaDraft
 import com.example.ui.theme.ChatThemePreset
 import com.example.ui.theme.ChatWallpaperStyle
+import com.example.ui.theme.ShanTickReadDark
+import com.example.ui.theme.ShanTickReadLight
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -153,6 +163,7 @@ fun ChatScreen(
   mediaVault: InMemoryMediaVault,
   mediaUploadProgress: String?,
   statusBanner: String?,
+  readReceiptBanner: String? = null,
   isDarkTheme: Boolean,
   chatTheme: ChatThemePreset = ChatThemePreset.EMERALD,
   wallpaperStyle: ChatWallpaperStyle = ChatWallpaperStyle.CLEAN,
@@ -183,6 +194,9 @@ fun ChatScreen(
     durationSec: Int?,
     isViewOnce: Boolean,
   ) -> Unit = { _, _, _, _, _, _ -> },
+  onSendStaticLocation: (Double, Double, String, Float?) -> Unit = { _, _, _, _ -> },
+  onStartLiveLocation: (Double, Double, String, Float?, Int) -> Unit = { _, _, _, _, _ -> },
+  onStopLiveLocation: (String) -> Unit = {},
   onShowMessageBanner: (String) -> Unit = {},
   onSystemPickerActiveChange: (Boolean) -> Unit,
   onStartCall: (Boolean) -> Unit,
@@ -206,6 +220,7 @@ fun ChatScreen(
   var showNicknameDialog by remember { mutableStateOf(false) }
   var showClearAllDialog by remember { mutableStateOf(false) }
   var showAttachmentSheet by remember { mutableStateOf(false) }
+  var showLocationSheet by remember { mutableStateOf(false) }
   var attachViewOnceMode by remember { mutableStateOf(false) }
   var showCameraCapture by remember { mutableStateOf(false) }
   var isRecordingVoice by remember { mutableStateOf(false) }
@@ -224,6 +239,7 @@ fun ChatScreen(
   }
   val voiceTooShortMsg = stringResource(id = R.string.voice_too_short)
   val viewOnceSenderBlockedMsg = stringResource(id = R.string.view_once_sender_blocked)
+  val locationPermissionRequiredMsg = stringResource(id = R.string.location_permission_required)
 
   DisposableEffect(voiceRecorder) {
     onDispose {
@@ -260,6 +276,37 @@ fun ChatScreen(
     onSystemPickerActiveChange(false)
     if (!granted) {
       onShowMessageBanner("Sesli mesaj için mikrofon izni gerekli.")
+    }
+  }
+
+  val locationPermissionLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.RequestMultiplePermissions(),
+  ) { grants ->
+    onSystemPickerActiveChange(false)
+    val fineOk = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true
+    val coarseOk = grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+    if (fineOk || coarseOk) {
+      showLocationSheet = true
+    } else {
+      onShowMessageBanner(locationPermissionRequiredMsg)
+    }
+  }
+
+  var notificationPrompted by rememberSaveable { mutableStateOf(false) }
+  val notificationPermissionLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.RequestPermission(),
+  ) { _ ->
+    onSystemPickerActiveChange(false)
+  }
+
+  LaunchedEffect(Unit) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+      !notificationPrompted &&
+      !ShanNotificationHelper.hasNotificationPermission(context)
+    ) {
+      notificationPrompted = true
+      onSystemPickerActiveChange(true)
+      notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
   }
 
@@ -541,6 +588,32 @@ fun ChatScreen(
         }
       }
 
+      AnimatedVisibility(visible = !readReceiptBanner.isNullOrBlank()) {
+        Surface(
+          color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f),
+          modifier = Modifier.fillMaxWidth().testTag("read_receipt_banner"),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.DoneAll,
+              contentDescription = null,
+              tint = if (isDarkTheme) ShanTickReadDark else ShanTickReadLight,
+              modifier = Modifier.size(18.dp),
+            )
+            Text(
+              text = readReceiptBanner.orEmpty(),
+              style = MaterialTheme.typography.bodySmall,
+              fontWeight = FontWeight.Medium,
+              color = MaterialTheme.colorScheme.onPrimaryContainer,
+            )
+          }
+        }
+      }
+
       AnimatedVisibility(visible = isSearchOpen) {
         Surface(
           color = MaterialTheme.colorScheme.surface,
@@ -633,7 +706,8 @@ fun ChatScreen(
               val mediaLoadState = mediaStates[msg.id] ?: MediaLoadState.NOT_LOADED
               val ramBytes = mediaVault.get(msg.id)
 
-              if (msg.type != MessageType.TEXT && !msg.isDeleted && !msg.isViewOnce &&
+              if (msg.type != MessageType.TEXT && msg.type != MessageType.LOCATION &&
+                !msg.isDeleted && !msg.isViewOnce &&
                 ramBytes == null && mediaLoadState == MediaLoadState.NOT_LOADED
               ) {
                 LaunchedEffect(msg.id) {
@@ -644,12 +718,14 @@ fun ChatScreen(
               ChatMessageBubble(
                 message = msg,
                 isMine = isMine,
+                isDarkTheme = isDarkTheme,
                 peerCode = session.peerCode,
                 peerDisplayName = peerDisplayName,
                 replyMessage = replyMsg,
                 mediaLoadState = mediaLoadState,
                 ramBytes = ramBytes,
                 onLongPress = { actionTargetMessage = msg },
+                onStopLiveLocation = onStopLiveLocation,
                 onClickMedia = {
                   if (msg.isViewOnce) {
                     if (!msg.isDeleted && !msg.isViewOnceOpened) {
@@ -753,6 +829,8 @@ fun ChatScreen(
             it.isDeleted -> "Silinmiş mesaj"
             it.isViewOnce && it.type == MessageType.VIDEO -> "Tek görüntülük video"
             it.isViewOnce -> "Tek görüntülük fotoğraf"
+            it.type == MessageType.LOCATION ->
+              if (it.locationPayload?.isLive == true) "Canlı konum" else "Konum"
             else -> it.text
           }
         }.orEmpty()
@@ -1132,7 +1210,7 @@ fun ChatScreen(
         bytes = currentViewer.bytes,
         onDismiss = dismissViewer,
       )
-      MessageType.TEXT, MessageType.AUDIO -> dismissViewer()
+      MessageType.TEXT, MessageType.AUDIO, MessageType.LOCATION -> dismissViewer()
     }
   }
 
@@ -1201,7 +1279,7 @@ fun ChatScreen(
         }
 
         Row(
-          modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 6.dp),
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
           horizontalArrangement = Arrangement.SpaceEvenly,
         ) {
           AttachmentOptionItem(
@@ -1252,9 +1330,44 @@ fun ChatScreen(
             },
             modifier = Modifier.testTag("pick_file_button"),
           )
+          AttachmentOptionItem(
+            icon = Icons.Rounded.LocationOn,
+            label = "Konum",
+            containerColor = Color(0xFF10B981),
+            onClick = {
+              showAttachmentSheet = false
+              if (ShanLocationManager.hasLocationPermission(context)) {
+                showLocationSheet = true
+              } else {
+                onSystemPickerActiveChange(true)
+                locationPermissionLauncher.launch(
+                  arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION,
+                  ),
+                )
+              }
+            },
+            modifier = Modifier.testTag("pick_location_button"),
+          )
         }
       }
     }
+  }
+
+  if (showLocationSheet) {
+    LocationPickerSheet(
+      isDarkTheme = isDarkTheme,
+      onSendStaticLocation = { loc, addr ->
+        showLocationSheet = false
+        onSendStaticLocation(loc.latitude, loc.longitude, addr, loc.accuracyMeters)
+      },
+      onStartLiveLocation = { loc, addr, mins ->
+        showLocationSheet = false
+        onStartLiveLocation(loc.latitude, loc.longitude, addr, loc.accuracyMeters, mins)
+      },
+      onDismiss = { showLocationSheet = false },
+    )
   }
 
   if (showThemeSheet) {
@@ -1486,15 +1599,18 @@ private fun PeerStatusStrip(
 private fun ChatMessageBubble(
   message: ChatMessage,
   isMine: Boolean,
+  isDarkTheme: Boolean = false,
   peerCode: String,
   peerDisplayName: String,
   replyMessage: ChatMessage?,
   mediaLoadState: MediaLoadState,
   ramBytes: ByteArray?,
   onLongPress: () -> Unit,
+  onStopLiveLocation: (String) -> Unit = {},
   onClickMedia: () -> Unit,
   onClickReplyPreview: (String) -> Unit,
 ) {
+  val context = LocalContext.current
   val haptics = LocalHapticFeedback.current
   val bubbleColor =
     if (isMine) MaterialTheme.colorScheme.tertiary
@@ -1528,7 +1644,7 @@ private fun ChatMessageBubble(
           )
           .combinedClickable(
             onClick = {
-              if (message.type != MessageType.TEXT && !message.isDeleted) {
+              if (message.type != MessageType.TEXT && message.type != MessageType.LOCATION && !message.isDeleted) {
                 onClickMedia()
               }
             },
@@ -1572,6 +1688,8 @@ private fun ChatMessageBubble(
                     replyMessage.isDeleted -> "Silinmiş mesaj"
                     replyMessage.isViewOnce && replyMessage.type == MessageType.VIDEO -> "Tek görüntülük video"
                     replyMessage.isViewOnce -> "Tek görüntülük fotoğraf"
+                    replyMessage.type == MessageType.LOCATION ->
+                      if (replyMessage.locationPayload?.isLive == true) "Canlı konum" else "Konum"
                     else -> replyMessage.text
                   },
                   style = MaterialTheme.typography.bodySmall,
@@ -1643,6 +1761,32 @@ private fun ChatMessageBubble(
                 isReady = ramBytes != null,
               )
             }
+
+            MessageType.LOCATION -> {
+              val payload = message.locationPayload
+              if (payload != null) {
+                LocationMessageBubbleCard(
+                  location = payload,
+                  isMine = isMine,
+                  isDarkTheme = isDarkTheme,
+                  onOpenGoogleMaps = {
+                    ShanLocationManager.openInGoogleMaps(
+                      context = context,
+                      latitude = payload.latitude,
+                      longitude = payload.longitude,
+                      label = payload.address,
+                    )
+                  },
+                  onStopLiveSharing = { onStopLiveLocation(message.id) },
+                )
+              } else {
+                Text(
+                  text = message.text,
+                  style = MaterialTheme.typography.bodyLarge,
+                  color = MaterialTheme.colorScheme.onSurface,
+                )
+              }
+            }
           }
         }
 
@@ -1650,7 +1794,7 @@ private fun ChatMessageBubble(
         Row(
           modifier = Modifier.align(Alignment.End),
           verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
           if (message.editedAtMillis != null && !message.isDeleted) {
             Text(
@@ -1664,6 +1808,44 @@ private fun ChatMessageBubble(
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
+          if (isMine && (!message.isDeleted || message.isViewOnceOpened)) {
+            val tickReadColor = if (isDarkTheme) ShanTickReadDark else ShanTickReadLight
+            val mutedTickColor = MaterialTheme.colorScheme.onSurfaceVariant
+            when {
+              message.isLocalPending -> {
+                Icon(
+                  imageVector = Icons.Rounded.Schedule,
+                  contentDescription = stringResource(id = R.string.cd_receipt_sending),
+                  tint = mutedTickColor.copy(alpha = 0.72f),
+                  modifier = Modifier.size(14.dp).testTag("message_tick_sending_${message.id}"),
+                )
+              }
+              message.readAtMillis != null || message.isViewOnceOpened -> {
+                Icon(
+                  imageVector = Icons.Rounded.DoneAll,
+                  contentDescription = stringResource(id = R.string.cd_receipt_read),
+                  tint = tickReadColor,
+                  modifier = Modifier.size(16.dp).testTag("message_tick_read_${message.id}"),
+                )
+              }
+              message.deliveredAtMillis != null -> {
+                Icon(
+                  imageVector = Icons.Rounded.DoneAll,
+                  contentDescription = stringResource(id = R.string.cd_receipt_delivered),
+                  tint = mutedTickColor.copy(alpha = 0.9f),
+                  modifier = Modifier.size(16.dp).testTag("message_tick_delivered_${message.id}"),
+                )
+              }
+              else -> {
+                Icon(
+                  imageVector = Icons.Rounded.Done,
+                  contentDescription = stringResource(id = R.string.cd_receipt_sent),
+                  tint = mutedTickColor.copy(alpha = 0.75f),
+                  modifier = Modifier.size(15.dp).testTag("message_tick_sent_${message.id}"),
+                )
+              }
+            }
+          }
         }
       }
     }

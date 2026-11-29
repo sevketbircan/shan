@@ -61,6 +61,17 @@
     <string name="view_once_sheet_label">Tek Görüntülük Modu</string>
     <string name="view_once_sheet_desc">Fotoğraf veya video 1 kez açılınca silinir</string>
     <string name="gallery_preview_title">Şifreli Medya Önizleme</string>
+    <string name="location_sheet_title">Konum Gönder</string>
+    <string name="location_send_current">Mevcut konumunu gönder</string>
+    <string name="location_share_live">Canlı konum paylaş</string>
+    <string name="location_live_hint">Sohbet açıkken konumun gerçek zamanlı güncellenir</string>
+    <string name="location_fetching">Konum alınıyor...</string>
+    <string name="location_open_google_maps">Google Haritalar\'da Aç</string>
+    <string name="location_stop_live">Paylaşımı Durdur</string>
+    <string name="location_live_ended">Canlı konum sona erdi</string>
+    <string name="location_live_badge">CANLI</string>
+    <string name="location_static_badge">Konum</string>
+    <string name="location_permission_required">Konum paylaşmak için konum izni gerekli.</string>
     <string name="action_reply">Yanıtla</string>
     <string name="action_edit">Düzenle</string>
     <string name="action_delete">Mesajı Sil</string>
@@ -79,4 +90,14 @@
     <string name="call_camera">Kamera</string>
     <string name="call_switch_camera">Kamera Değiştir</string>
     <string name="supabase_missing_banner">Supabase yapılandırılmadı: Secrets panelinden SUPABASE_URL ve SUPABASE_ANON_KEY ekleyin.</string>
+    <string name="receipt_notification_channel_name">Okundu Bildirimleri</string>
+    <string name="receipt_notification_channel_desc">Karşı taraf gönderdiğiniz mesajı açtığında bildirim gösterir.</string>
+    <string name="receipt_notification_title">Okundu Bilgisi</string>
+    <string name="receipt_notification_single">%1$s gönderdiğin mesajı açtı.</string>
+    <string name="receipt_notification_multiple">%1$s gönderdiğin %2$d mesajı açtı.</string>
+    <string name="receipt_notification_view_once">%1$s tek görüntülük medyanı açtı.</string>
+    <string name="cd_receipt_sending">Gönderiliyor</string>
+    <string name="cd_receipt_sent">Gönderildi</string>
+    <string name="cd_receipt_delivered">İletildi</string>
+    <string name="cd_receipt_read">Okundu</string>
 </resources>

@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.R
 import com.example.auth.ActiveSession
 import com.example.auth.AuthRegistry
 import com.example.crypto.Base64Codec
@@ -18,8 +19,10 @@ import com.example.data.CallPhase
 import com.example.data.CallUiState
 import com.example.data.ChatMessage
 import com.example.data.InMemoryMediaVault
+import com.example.data.LocationPayload
 import com.example.data.MediaLoadState
 import com.example.data.MediaMetadata
+import com.example.data.MessageReceiptCodec
 import com.example.data.MessageType
 import com.example.data.PeerPresence
 import com.example.data.RealtimeEvent
@@ -29,6 +32,8 @@ import com.example.data.SupabaseClient
 import com.example.data.SupabaseMediaChunkRow
 import com.example.data.SupabaseMessageRow
 import com.example.data.SupabaseUserRow
+import com.example.location.ShanLocationManager
+import com.example.notifications.ShanNotificationHelper
 import com.example.rtc.CallSignalTransport
 import com.example.rtc.WebRtcCallManager
 import com.example.ui.theme.ChatThemePreset
@@ -145,6 +150,9 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
   private val _pendingMediaDraft = MutableStateFlow<PendingMediaDraft?>(null)
   val pendingMediaDraft: StateFlow<PendingMediaDraft?> = _pendingMediaDraft.asStateFlow()
 
+  private val _readReceiptBanner = MutableStateFlow<String?>(null)
+  val readReceiptBanner: StateFlow<String?> = _readReceiptBanner.asStateFlow()
+
   val isRealtimeConnected: StateFlow<Boolean> = supabase.isRealtimeConnected
   val isSupabaseConfigured: Boolean
     get() = supabase.isConfigured
@@ -156,10 +164,17 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
   private var expiryJob: Job? = null
   private var typingDebounceJob: Job? = null
   private var peerTypingTimeoutJob: Job? = null
+  private var liveLocationJob: Job? = null
+  private var readBannerClearJob: Job? = null
+  private var activeLiveMessageId: String? = null
+  private var initialSyncCompleted = false
   private var lastSentTyping = false
   private var lastLocalTypingPulseMs = 0L
   private var lastPeerTypingBroadcastMs = 0L
   private var seenSignalIds = mutableSetOf<String>()
+  private val notifiedReadMessageIds = mutableSetOf<String>()
+  private val sentDeliveredAckIds = mutableSetOf<String>()
+  private val sentReadAckIds = mutableSetOf<String>()
 
   private val callTransport = object : CallSignalTransport {
     override fun sendOffer(callId: String, isVideo: Boolean, sdp: String, sdpType: String) {
@@ -216,6 +231,7 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
   val webRtcManager = WebRtcCallManager(application.applicationContext, callTransport)
 
   init {
+    ShanNotificationHelper.ensureChannels(application.applicationContext)
     viewModelScope.launch {
       val prefs = getApplication<Application>().shanUiPrefs.data.first()
       _isDarkTheme.value = prefs[darkThemePrefKey] ?: true
@@ -320,8 +336,10 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun finishMatrixBootEarly() {
-    if (_stage.value == AppStage.MATRIX_BOOT && _activeSession.value != null) {
+    val session = _activeSession.value ?: return
+    if (_stage.value == AppStage.MATRIX_BOOT) {
       _stage.value = AppStage.CHAT
+      markVisibleIncomingMessagesAsRead(session)
     }
   }
 
@@ -343,6 +361,12 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
     typingDebounceJob = null
     peerTypingTimeoutJob?.cancel()
     peerTypingTimeoutJob = null
+    liveLocationJob?.cancel()
+    liveLocationJob = null
+    readBannerClearJob?.cancel()
+    readBannerClearJob = null
+    activeLiveMessageId = null
+    initialSyncCompleted = false
     lastSentTyping = false
     lastLocalTypingPulseMs = 0L
     lastPeerTypingBroadcastMs = 0L
@@ -368,6 +392,7 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     mediaVault.wipeAll()
+    ShanLocationManager.clearMapTileCache()
     _mediaStates.value = emptyMap()
     _messages.value = emptyList()
     _composerText.value = ""
@@ -377,12 +402,16 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
     _prefixSuggestions.value = emptyList()
     _loginError.value = null
     _statusBanner.value = null
+    _readReceiptBanner.value = null
     _activeSession.value = null
     _peerNickname.value = ""
     _pendingMediaDraft.value?.bytes?.fill(0)
     _pendingMediaDraft.value = null
     _loveHeartsTrigger.value = 0L
     seenSignalIds.clear()
+    notifiedReadMessageIds.clear()
+    sentDeliveredAckIds.clear()
+    sentReadAckIds.clear()
     _stage.value = AppStage.LOGIN
   }
 
@@ -439,10 +468,41 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
     supabase.fetchActiveMessages().onSuccess { rows ->
       _statusBanner.value = null
       val now = System.currentTimeMillis()
+      val existingById = _messages.value.associateBy { it.id }
       val decrypted = rows.mapNotNull { row ->
-        decryptSupabaseMessage(session, row)
+        decryptSupabaseMessage(session, row)?.let { decoded ->
+          val prev = existingById[decoded.id]
+          if (prev != null) {
+            val readAt = decoded.readAtMillis ?: prev.readAtMillis
+            val deliveredAt = decoded.deliveredAtMillis ?: prev.deliveredAtMillis ?: readAt
+            decoded.copy(deliveredAtMillis = deliveredAt, readAtMillis = readAt)
+          } else {
+            decoded
+          }
+        }
       }.filter { it.expiresAtMillis > now }
+
       _messages.value = decrypted
+
+      val myReadMsgs = decrypted.filter { msg ->
+        msg.senderCode == session.userCode &&
+          (!msg.isDeleted || msg.isViewOnceOpened) &&
+          (msg.readAtMillis != null || msg.isViewOnceOpened)
+      }
+      if (!initialSyncCompleted) {
+        initialSyncCompleted = true
+        myReadMsgs.forEach { notifiedReadMessageIds.add(it.id) }
+      } else {
+        val newlyRead = myReadMsgs.filter { notifiedReadMessageIds.add(it.id) }
+        if (newlyRead.isNotEmpty()) {
+          notifyPeerReadMessages(session, newlyRead)
+        }
+      }
+
+      acknowledgeDeliveredIncomingMessages(session, decrypted)
+      if (_stage.value == AppStage.CHAT) {
+        markVisibleIncomingMessagesAsRead(session)
+      }
     }.onFailure { err ->
       _statusBanner.value = "Senkronizasyon uyarısı: ${err.message}"
     }
@@ -471,12 +531,20 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
           }
 
           is RealtimeEvent.MessageUpserted -> {
-            val msg = decryptSupabaseMessage(session, event.message) ?: return@collect
-            if (msg.expiresAtMillis <= System.currentTimeMillis()) return@collect
-            if (msg.isDeleted) {
-              mediaVault.remove(msg.id)
-              _mediaStates.update { it - msg.id }
+            val decoded = decryptSupabaseMessage(session, event.message) ?: return@collect
+            if (decoded.expiresAtMillis <= System.currentTimeMillis()) return@collect
+            if (decoded.isDeleted) {
+              mediaVault.remove(decoded.id)
+              _mediaStates.update { it - decoded.id }
             }
+            val existing = _messages.value.firstOrNull { it.id == decoded.id }
+            val mergedReadAt = decoded.readAtMillis ?: existing?.readAtMillis ?: if (decoded.isViewOnceOpened) System.currentTimeMillis() else null
+            val mergedDeliveredAt = decoded.deliveredAtMillis ?: existing?.deliveredAtMillis ?: mergedReadAt
+            val msg = decoded.copy(
+              deliveredAtMillis = mergedDeliveredAt,
+              readAtMillis = mergedReadAt,
+            )
+
             _messages.update { current ->
               val idx = current.indexOfFirst { it.id == msg.id }
               if (idx >= 0) {
@@ -484,6 +552,26 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
               } else {
                 (current + msg).sortedBy { it.createdAtMillis }
               }
+            }
+
+            if (msg.senderCode == session.userCode &&
+              (!msg.isDeleted || msg.isViewOnceOpened) &&
+              (msg.readAtMillis != null || msg.isViewOnceOpened)
+            ) {
+              if (notifiedReadMessageIds.add(msg.id)) {
+                notifyPeerReadMessages(session, listOf(msg))
+              }
+            } else if (msg.senderCode == session.peerCode && !msg.isDeleted) {
+              acknowledgeDeliveredIncomingMessages(session, listOf(msg))
+              if (_stage.value == AppStage.CHAT) {
+                markVisibleIncomingMessagesAsRead(session)
+              }
+            }
+          }
+
+          is RealtimeEvent.MessageReceiptBroadcast -> {
+            if (event.senderCode == session.peerCode) {
+              applyPeerReceiptBroadcast(session, event)
             }
           }
 
@@ -504,6 +592,10 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
             _messages.value = emptyList()
             _replyTarget.value = null
             _editTarget.value = null
+            _readReceiptBanner.value = null
+            notifiedReadMessageIds.clear()
+            sentDeliveredAckIds.clear()
+            sentReadAckIds.clear()
           }
 
           is RealtimeEvent.LoveHeartsBroadcast -> {
@@ -512,6 +604,158 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
             }
           }
         }
+      }
+    }
+  }
+
+  private fun acknowledgeDeliveredIncomingMessages(
+    session: ActiveSession,
+    candidates: List<ChatMessage>,
+  ) {
+    val idsToDeliver = candidates
+      .filter { msg ->
+        msg.senderCode == session.peerCode &&
+          !msg.isDeleted &&
+          msg.deliveredAtMillis == null &&
+          !sentDeliveredAckIds.contains(msg.id)
+      }
+      .map { it.id }
+
+    if (idsToDeliver.isEmpty()) return
+    sentDeliveredAckIds.addAll(idsToDeliver)
+    val now = System.currentTimeMillis()
+    val idSet = idsToDeliver.toSet()
+
+    _messages.update { list ->
+      list.map {
+        if (it.id in idSet && it.deliveredAtMillis == null) {
+          it.copy(deliveredAtMillis = now)
+        } else {
+          it
+        }
+      }
+    }
+
+    supabase.broadcastMessageReceipts(
+      senderCode = session.userCode,
+      messageIds = idsToDeliver,
+      receiptType = "delivered",
+      timestampMillis = now,
+    )
+    viewModelScope.launch(Dispatchers.IO) {
+      supabase.persistMessageReceipts(
+        messageIds = idsToDeliver,
+        deliveredAtMillis = now,
+        readAtMillis = null,
+      )
+    }
+  }
+
+  fun markVisibleIncomingMessagesAsRead(session: ActiveSession? = _activeSession.value) {
+    val active = session ?: return
+    if (_stage.value != AppStage.CHAT) return
+
+    val unread = _messages.value.filter { msg ->
+      msg.senderCode == active.peerCode &&
+        !msg.isDeleted &&
+        msg.readAtMillis == null &&
+        !sentReadAckIds.contains(msg.id)
+    }
+    if (unread.isEmpty()) return
+
+    val idsToRead = unread.map { it.id }
+    sentDeliveredAckIds.addAll(idsToRead)
+    sentReadAckIds.addAll(idsToRead)
+    val now = System.currentTimeMillis()
+    val idSet = idsToRead.toSet()
+
+    _messages.update { list ->
+      list.map {
+        if (it.id in idSet) {
+          it.copy(
+            deliveredAtMillis = it.deliveredAtMillis ?: now,
+            readAtMillis = it.readAtMillis ?: now,
+          )
+        } else {
+          it
+        }
+      }
+    }
+
+    supabase.broadcastMessageReceipts(
+      senderCode = active.userCode,
+      messageIds = idsToRead,
+      receiptType = "read",
+      timestampMillis = now,
+    )
+    viewModelScope.launch(Dispatchers.IO) {
+      supabase.persistMessageReceipts(
+        messageIds = idsToRead,
+        deliveredAtMillis = now,
+        readAtMillis = now,
+      )
+    }
+  }
+
+  private fun applyPeerReceiptBroadcast(
+    session: ActiveSession,
+    event: RealtimeEvent.MessageReceiptBroadcast,
+  ) {
+    val idSet = event.messageIds.toSet()
+    val isReadEvent = event.receiptType == "read"
+    val newlyRead = mutableListOf<ChatMessage>()
+
+    _messages.update { list ->
+      list.map { msg ->
+        if (msg.id in idSet && msg.senderCode == session.userCode) {
+          val nextDelivered = msg.deliveredAtMillis ?: event.timestampMillis
+          val nextRead = if (isReadEvent) (msg.readAtMillis ?: event.timestampMillis) else msg.readAtMillis
+          val updated = msg.copy(
+            deliveredAtMillis = nextDelivered,
+            readAtMillis = nextRead,
+          )
+          if (isReadEvent && notifiedReadMessageIds.add(msg.id)) {
+            newlyRead.add(updated)
+          }
+          updated
+        } else {
+          msg
+        }
+      }
+    }
+
+    if (newlyRead.isNotEmpty()) {
+      notifyPeerReadMessages(session, newlyRead)
+    }
+  }
+
+  private fun notifyPeerReadMessages(
+    session: ActiveSession,
+    newlyRead: List<ChatMessage>,
+  ) {
+    if (newlyRead.isEmpty()) return
+    val ctx = getApplication<Application>()
+    val peerLabel = _peerNickname.value.trim().ifEmpty { session.peerCode }
+    val singleViewOnce = newlyRead.size == 1 && newlyRead.first().isViewOnceOpened
+
+    ShanNotificationHelper.showReadReceiptNotification(
+      context = ctx,
+      peerDisplayName = peerLabel,
+      openedCount = newlyRead.size,
+      isViewOnceOpened = singleViewOnce,
+    )
+
+    val bannerText = when {
+      singleViewOnce -> ctx.getString(R.string.receipt_notification_view_once, peerLabel)
+      newlyRead.size == 1 -> ctx.getString(R.string.receipt_notification_single, peerLabel)
+      else -> ctx.getString(R.string.receipt_notification_multiple, peerLabel, newlyRead.size)
+    }
+    _readReceiptBanner.value = bannerText
+    readBannerClearJob?.cancel()
+    readBannerClearJob = viewModelScope.launch {
+      delay(3_200L)
+      if (_readReceiptBanner.value == bannerText) {
+        _readReceiptBanner.value = null
       }
     }
   }
@@ -693,6 +937,208 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
+  fun sendStaticLocation(
+    latitude: Double,
+    longitude: Double,
+    address: String,
+    accuracyMeters: Float?,
+  ) {
+    val session = _activeSession.value ?: return
+    val replyId = _replyTarget.value?.id
+    _replyTarget.value = null
+
+    val now = System.currentTimeMillis()
+    val payload = LocationPayload(
+      latitude = latitude,
+      longitude = longitude,
+      address = address,
+      accuracyMeters = accuracyMeters,
+      isLive = false,
+      updatedAtMillis = now,
+    )
+    insertEncryptedLocationMessage(session, payload, replyId)
+  }
+
+  fun startLiveLocationSharing(
+    latitude: Double,
+    longitude: Double,
+    address: String,
+    accuracyMeters: Float?,
+    durationMinutes: Int,
+  ) {
+    val session = _activeSession.value ?: return
+    val replyId = _replyTarget.value?.id
+    _replyTarget.value = null
+
+    liveLocationJob?.cancel()
+    val now = System.currentTimeMillis()
+    val liveExpiresAt = now + durationMinutes * 60_000L
+    val payload = LocationPayload(
+      latitude = latitude,
+      longitude = longitude,
+      address = address,
+      accuracyMeters = accuracyMeters,
+      isLive = true,
+      liveExpiresAtMillis = liveExpiresAt,
+      updatedAtMillis = now,
+      isStopped = false,
+    )
+    val messageId = insertEncryptedLocationMessage(session, payload, replyId)
+    activeLiveMessageId = messageId
+
+    liveLocationJob = viewModelScope.launch {
+      val expiryWatcher = launch {
+        val waitMs = (liveExpiresAt - System.currentTimeMillis()).coerceAtLeast(1_000L)
+        delay(waitMs)
+        stopLiveLocationSharing(messageId)
+      }
+      try {
+        ShanLocationManager.observeLocationUpdates(getApplication(), intervalMillis = 6_000L)
+          .collect { fix ->
+            if (System.currentTimeMillis() >= liveExpiresAt || _activeSession.value != session) {
+              return@collect
+            }
+            val newAddr = ShanLocationManager.reverseGeocodeAddress(
+              getApplication(),
+              fix.latitude,
+              fix.longitude,
+            )
+            val updatedPayload = LocationPayload(
+              latitude = fix.latitude,
+              longitude = fix.longitude,
+              address = newAddr,
+              accuracyMeters = fix.accuracyMeters,
+              isLive = true,
+              liveExpiresAtMillis = liveExpiresAt,
+              updatedAtMillis = System.currentTimeMillis(),
+              isStopped = false,
+            )
+            updateEncryptedLocationMessage(session, messageId, updatedPayload)
+          }
+      } finally {
+        expiryWatcher.cancel()
+      }
+    }
+  }
+
+  fun stopLiveLocationSharing(messageId: String) {
+    val session = _activeSession.value ?: return
+    if (activeLiveMessageId == messageId) {
+      liveLocationJob?.cancel()
+      liveLocationJob = null
+      activeLiveMessageId = null
+    }
+    val currentMsg = _messages.value.firstOrNull { it.id == messageId } ?: return
+    val currentLoc = currentMsg.locationPayload ?: return
+    if (currentLoc.isStopped) return
+
+    val stoppedPayload = currentLoc.copy(
+      isStopped = true,
+      updatedAtMillis = System.currentTimeMillis(),
+    )
+    updateEncryptedLocationMessage(session, messageId, stoppedPayload)
+  }
+
+  private fun insertEncryptedLocationMessage(
+    session: ActiveSession,
+    payload: LocationPayload,
+    replyId: String?,
+  ): String {
+    val messageId = UUID.randomUUID().toString()
+    val now = payload.updatedAtMillis.takeIf { it > 0L } ?: System.currentTimeMillis()
+    val expires = now + TWENTY_FOUR_HOURS_MS
+    val displayLabel = payload.address.ifBlank {
+      ShanLocationManager.formatCoords(payload.latitude, payload.longitude)
+    }
+
+    val localMsg = ChatMessage(
+      id = messageId,
+      senderCode = session.userCode,
+      recipientCode = session.peerCode,
+      type = MessageType.LOCATION,
+      text = displayLabel,
+      replyToId = replyId,
+      locationPayload = payload,
+      createdAtMillis = now,
+      expiresAtMillis = expires,
+      isLocalPending = true,
+    )
+    _messages.update { it + localMsg }
+
+    viewModelScope.launch(Dispatchers.IO) {
+      val wirePlain = "$LOCATION_WIRE_PREFIX${json.encodeToString(payload)}"
+      val aad = "${session.userCode}|${session.peerCode}|$messageId"
+      val envelope = ShanCrypto.encryptWithSharedSecret(
+        ecdhSharedSecret = session.sharedSecret,
+        contextId = messageId,
+        aad = aad,
+        plaintext = wirePlain.toByteArray(StandardCharsets.UTF_8),
+      )
+      val row = SupabaseMessageRow(
+        id = messageId,
+        senderCode = session.userCode,
+        recipientCode = session.peerCode,
+        messageType = MessageType.TEXT.wire,
+        ciphertextB64 = envelope.ciphertextB64,
+        ivB64 = envelope.ivB64,
+        hkdfSaltB64 = envelope.hkdfSaltB64,
+        replyToId = replyId,
+        createdAt = SupabaseClient.formatIsoUtc(now),
+        expiresAt = SupabaseClient.formatIsoUtc(expires),
+      )
+      supabase.insertMessage(row).onSuccess {
+        _messages.update { list ->
+          list.map { if (it.id == messageId) it.copy(isLocalPending = false) else it }
+        }
+      }.onFailure { err ->
+        _statusBanner.value = "Konum gönderilemedi: ${err.message}"
+      }
+    }
+    return messageId
+  }
+
+  private fun updateEncryptedLocationMessage(
+    session: ActiveSession,
+    messageId: String,
+    updatedPayload: LocationPayload,
+  ) {
+    val now = System.currentTimeMillis()
+    val displayLabel = updatedPayload.address.ifBlank {
+      ShanLocationManager.formatCoords(updatedPayload.latitude, updatedPayload.longitude)
+    }
+    _messages.update { list ->
+      list.map {
+        if (it.id == messageId) {
+          it.copy(
+            text = displayLabel,
+            locationPayload = updatedPayload,
+            editedAtMillis = now,
+          )
+        } else {
+          it
+        }
+      }
+    }
+
+    viewModelScope.launch(Dispatchers.IO) {
+      val wirePlain = "$LOCATION_WIRE_PREFIX${json.encodeToString(updatedPayload)}"
+      val aad = "${session.userCode}|${session.peerCode}|$messageId"
+      val envelope = ShanCrypto.encryptWithSharedSecret(
+        ecdhSharedSecret = session.sharedSecret,
+        contextId = messageId,
+        aad = aad,
+        plaintext = wirePlain.toByteArray(StandardCharsets.UTF_8),
+      )
+      supabase.editMessage(
+        messageId = messageId,
+        ciphertextB64 = envelope.ciphertextB64,
+        ivB64 = envelope.ivB64,
+        hkdfSaltB64 = envelope.hkdfSaltB64,
+        editedAtIso = SupabaseClient.formatIsoUtc(now),
+      )
+    }
+  }
+
   private fun performEditMessage(session: ActiveSession, target: ChatMessage, newText: String) {
     val now = System.currentTimeMillis()
     _messages.update { list ->
@@ -760,8 +1206,13 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
     _messages.update { list ->
       list.map { if (it.id == message.id) it.copy(reactions = updated) else it }
     }
+    val wireReactions = MessageReceiptCodec.encodeWireReactions(
+      userReactions = updated,
+      deliveredAtMillis = message.deliveredAtMillis,
+      readAtMillis = message.readAtMillis,
+    )
     viewModelScope.launch(Dispatchers.IO) {
-      supabase.updateReactions(message.id, updated)
+      supabase.updateReactions(message.id, wireReactions)
     }
   }
 
@@ -867,6 +1318,10 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
     if (!message.isViewOnce || message.isDeleted) return
     if (message.senderCode == session.userCode) return
 
+    val now = System.currentTimeMillis()
+    sentDeliveredAckIds.add(message.id)
+    sentReadAckIds.add(message.id)
+
     mediaVault.remove(message.id)
     _mediaStates.update { it - message.id }
     _messages.update { list ->
@@ -877,14 +1332,27 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
             isViewOnceOpened = true,
             text = "",
             mediaMeta = null,
+            deliveredAtMillis = it.deliveredAtMillis ?: now,
+            readAtMillis = it.readAtMillis ?: now,
           )
         } else {
           it
         }
       }
     }
+    supabase.broadcastMessageReceipts(
+      senderCode = session.userCode,
+      messageIds = listOf(message.id),
+      receiptType = "read",
+      timestampMillis = now,
+    )
     viewModelScope.launch(Dispatchers.IO) {
       supabase.markViewOnceOpened(message.id)
+      supabase.persistMessageReceipts(
+        messageIds = listOf(message.id),
+        deliveredAtMillis = now,
+        readAtMillis = now,
+      )
     }
   }
 
@@ -1242,9 +1710,14 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
     val expires = row.expiresAt?.let { SupabaseClient.parseIsoMillis(it) } ?: (created + TWENTY_FOUR_HOURS_MS)
     val edited = row.editedAt?.let { SupabaseClient.parseIsoMillis(it) }
     val type = MessageType.fromWire(row.messageType)
+    val userReactions = MessageReceiptCodec.extractUserReactions(row.reactions)
+    val wireReadAt = MessageReceiptCodec.extractReadAtMillis(row.reactions)
+    val wireDeliveredAt = MessageReceiptCodec.extractDeliveredAtMillis(row.reactions)
 
     if (row.isDeleted) {
       val wasViewOnceOpened = row.ciphertextB64 == SupabaseClient.VIEW_ONCE_OPENED_MARKER
+      val effectiveReadAt = wireReadAt ?: if (wasViewOnceOpened) edited else null
+      val effectiveDeliveredAt = wireDeliveredAt ?: effectiveReadAt
       return ChatMessage(
         id = row.id,
         senderCode = row.senderCode,
@@ -1255,7 +1728,9 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
         editedAtMillis = edited,
         isDeleted = true,
         isViewOnceOpened = wasViewOnceOpened,
-        reactions = row.reactions,
+        reactions = userReactions,
+        deliveredAtMillis = effectiveDeliveredAt,
+        readAtMillis = effectiveReadAt,
         createdAtMillis = created,
         expiresAtMillis = expires,
       )
@@ -1273,6 +1748,34 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
       )
       String(plain, StandardCharsets.UTF_8)
     }.getOrElse { return null }
+
+    if (type == MessageType.TEXT && decryptedText.startsWith(LOCATION_WIRE_PREFIX)) {
+      val locPayload = runCatching {
+        json.decodeFromString<LocationPayload>(
+          decryptedText.removePrefix(LOCATION_WIRE_PREFIX),
+        )
+      }.getOrNull()
+      if (locPayload != null) {
+        return ChatMessage(
+          id = row.id,
+          senderCode = row.senderCode,
+          recipientCode = row.recipientCode,
+          type = MessageType.LOCATION,
+          text = locPayload.address.ifBlank {
+            ShanLocationManager.formatCoords(locPayload.latitude, locPayload.longitude)
+          },
+          replyToId = row.replyToId,
+          editedAtMillis = edited,
+          isDeleted = false,
+          reactions = userReactions,
+          locationPayload = locPayload,
+          deliveredAtMillis = wireDeliveredAt,
+          readAtMillis = wireReadAt,
+          createdAtMillis = created,
+          expiresAtMillis = expires,
+        )
+      }
+    }
 
     val mediaMeta = if (
       type != MessageType.TEXT &&
@@ -1318,8 +1821,10 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
       replyToId = row.replyToId,
       editedAtMillis = edited,
       isDeleted = false,
-      reactions = row.reactions,
+      reactions = userReactions,
       mediaMeta = mediaMeta,
+      deliveredAtMillis = wireDeliveredAt,
+      readAtMillis = wireReadAt,
       createdAtMillis = created,
       expiresAtMillis = expires,
     )
@@ -1346,5 +1851,6 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
     const val CHUNK_SIZE_BYTES = 262_144 // 256 KB encrypted chunks
     const val MAX_MEDIA_BYTES = 25 * 1024 * 1024 // 25 MB RAM safety cap
     const val TWENTY_FOUR_HOURS_MS = 24L * 60L * 60L * 1000L
+    const val LOCATION_WIRE_PREFIX = "__SHAN_LOC_V1__:"
   }
 }

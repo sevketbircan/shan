@@ -39,6 +39,7 @@ fun ShanApp(viewModel: ShanViewModel) {
   val loveHeartsTrigger by viewModel.loveHeartsTrigger.collectAsStateWithLifecycle()
   val peerNickname by viewModel.peerNickname.collectAsStateWithLifecycle()
   val pendingGalleryDraft by viewModel.pendingMediaDraft.collectAsStateWithLifecycle()
+  val readReceiptBanner by viewModel.readReceiptBanner.collectAsStateWithLifecycle()
 
   // Lock session cleanly if user presses back on Chat/Matrix screen
   BackHandler(enabled = stage == AppStage.CHAT || stage == AppStage.MATRIX_BOOT) {
@@ -94,6 +95,7 @@ fun ShanApp(viewModel: ShanViewModel) {
                 mediaVault = viewModel.mediaVault,
                 mediaUploadProgress = mediaUploadProgress,
                 statusBanner = statusBanner,
+                readReceiptBanner = readReceiptBanner,
                 isDarkTheme = isDarkTheme,
                 chatTheme = chatTheme,
                 wallpaperStyle = wallpaperStyle,
@@ -117,6 +119,9 @@ fun ShanApp(viewModel: ShanViewModel) {
                 onDiscardGalleryDraft = viewModel::discardPendingMediaDraft,
                 onConsumeViewOnce = viewModel::consumeViewOnceMedia,
                 onSendCapturedMedia = viewModel::sendCapturedMediaBytes,
+                onSendStaticLocation = viewModel::sendStaticLocation,
+                onStartLiveLocation = viewModel::startLiveLocationSharing,
+                onStopLiveLocation = viewModel::stopLiveLocationSharing,
                 onShowMessageBanner = viewModel::showTemporaryBanner,
                 onSystemPickerActiveChange = { active -> viewModel.isSystemPickerActive = active },
                 onStartCall = viewModel::startOutgoingCall,
