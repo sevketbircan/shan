@@ -83,6 +83,12 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
   private val _wallpaperStyle = MutableStateFlow(ChatWallpaperStyle.CLEAN)
   val wallpaperStyle: StateFlow<ChatWallpaperStyle> = _wallpaperStyle.asStateFlow()
 
+  private val _peerNickname = MutableStateFlow("")
+  val peerNickname: StateFlow<String> = _peerNickname.asStateFlow()
+
+  private fun peerNicknamePrefKey(userCode: String) =
+    stringPreferencesKey("peer_nickname_$userCode")
+
   private val _loginCode = MutableStateFlow("")
   val loginCode: StateFlow<String> = _loginCode.asStateFlow()
 
@@ -243,6 +249,22 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
+  fun setPeerNickname(nickname: String) {
+    val session = _activeSession.value ?: return
+    val cleaned = nickname.trim().take(28)
+    _peerNickname.value = cleaned
+    viewModelScope.launch {
+      getApplication<Application>().shanUiPrefs.edit { prefs ->
+        val key = peerNicknamePrefKey(session.userCode)
+        if (cleaned.isEmpty()) {
+          prefs.remove(key)
+        } else {
+          prefs[key] = cleaned
+        }
+      }
+    }
+  }
+
   fun onLoginCodeChanged(value: String) {
     _loginCode.value = value
     _loginError.value = null
@@ -274,6 +296,8 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
       if (session == null) {
         _loginError.value = "Geçersiz User veya Password."
       } else {
+        val prefs = getApplication<Application>().shanUiPrefs.data.first()
+        _peerNickname.value = prefs[peerNicknamePrefKey(session.userCode)].orEmpty()
         _activeSession.value = session
         _peerPresence.value = PeerPresence(peerCode = session.peerCode)
         _loginCode.value = ""
@@ -343,6 +367,7 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
     _loginError.value = null
     _statusBanner.value = null
     _activeSession.value = null
+    _peerNickname.value = ""
     _loveHeartsTrigger.value = 0L
     seenSignalIds.clear()
     _stage.value = AppStage.LOGIN
