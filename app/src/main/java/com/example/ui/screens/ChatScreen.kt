@@ -149,6 +149,7 @@ fun ChatScreen(
   chatTheme: ChatThemePreset = ChatThemePreset.EMERALD,
   wallpaperStyle: ChatWallpaperStyle = ChatWallpaperStyle.CLEAN,
   loveHeartsTrigger: Long = 0L,
+  peerNickname: String = "",
   isRealtimeConnected: Boolean,
   isSupabaseConfigured: Boolean,
   onComposerTextChange: (String) -> Unit,
@@ -174,6 +175,7 @@ fun ChatScreen(
   onToggleTheme: () -> Unit,
   onSelectChatTheme: (ChatThemePreset) -> Unit = {},
   onSelectWallpaperStyle: (ChatWallpaperStyle) -> Unit = {},
+  onSavePeerNickname: (String) -> Unit = {},
   onClearAllMessages: () -> Unit,
   onLockSession: () -> Unit,
   modifier: Modifier = Modifier,
@@ -187,6 +189,7 @@ fun ChatScreen(
   var showOverflowMenu by remember { mutableStateOf(false) }
   var showEncryptionDialog by remember { mutableStateOf(false) }
   var showThemeSheet by remember { mutableStateOf(false) }
+  var showNicknameDialog by remember { mutableStateOf(false) }
   var showClearAllDialog by remember { mutableStateOf(false) }
   var showAttachmentSheet by remember { mutableStateOf(false) }
   var showCameraCapture by remember { mutableStateOf(false) }
@@ -200,6 +203,9 @@ fun ChatScreen(
   var viewerMessage by remember { mutableStateOf<ChatMessage?>(null) }
   var pendingCallIsVideo by remember { mutableStateOf<Boolean?>(null) }
 
+  val peerDisplayName = remember(peerNickname, peerPresence.peerCode, session.peerCode) {
+    peerNickname.trim().ifEmpty { peerPresence.peerCode.ifEmpty { session.peerCode } }
+  }
   val voiceTooShortMsg = stringResource(id = R.string.voice_too_short)
 
   DisposableEffect(voiceRecorder) {
@@ -402,6 +408,15 @@ fun ChatScreen(
                   modifier = Modifier.testTag("menu_chat_theme"),
                 )
                 DropdownMenuItem(
+                  text = { Text(stringResource(id = R.string.menu_peer_nickname)) },
+                  leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
+                  onClick = {
+                    showOverflowMenu = false
+                    showNicknameDialog = true
+                  },
+                  modifier = Modifier.testTag("menu_peer_nickname"),
+                )
+                DropdownMenuItem(
                   text = { Text(stringResource(id = R.string.menu_encryption_info)) },
                   leadingIcon = { Icon(Icons.Rounded.Lock, contentDescription = null) },
                   onClick = {
@@ -443,9 +458,11 @@ fun ChatScreen(
           },
         )
 
-        // Horizontal status row immediately below header: ONLY peer code + online/last seen/typing
+        // Horizontal status row immediately below header: local peer display name + online/last seen/typing
         PeerStatusStrip(
+          displayName = peerDisplayName,
           peerPresence = peerPresence,
+          onEditNickname = { showNicknameDialog = true },
           modifier = Modifier.fillMaxWidth().testTag("peer_status_strip"),
         )
         HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
@@ -590,6 +607,8 @@ fun ChatScreen(
               ChatMessageBubble(
                 message = msg,
                 isMine = isMine,
+                peerCode = session.peerCode,
+                peerDisplayName = peerDisplayName,
                 replyMessage = replyMsg,
                 mediaLoadState = mediaLoadState,
                 ramBytes = ramBytes,
@@ -657,7 +676,7 @@ fun ChatScreen(
                   .background(MaterialTheme.colorScheme.primary),
             )
             Text(
-              text = "${peerPresence.peerCode} yazıyor...",
+              text = "$peerDisplayName yazıyor...",
               style = MaterialTheme.typography.labelMedium,
               color = MaterialTheme.colorScheme.primary,
             )
@@ -1168,6 +1187,89 @@ fun ChatScreen(
     )
   }
 
+  if (showNicknameDialog) {
+    var nicknameDraft by remember(showNicknameDialog, peerNickname) {
+      mutableStateOf(peerNickname)
+    }
+    AlertDialog(
+      onDismissRequest = { showNicknameDialog = false },
+      icon = {
+        Icon(
+          imageVector = Icons.Rounded.Edit,
+          contentDescription = null,
+          tint = MaterialTheme.colorScheme.primary,
+        )
+      },
+      title = { Text(stringResource(id = R.string.nickname_dialog_title)) },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+          Text(
+            text = stringResource(id = R.string.nickname_dialog_helper),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          OutlinedTextField(
+            value = nicknameDraft,
+            onValueChange = { input ->
+              if (input.length <= 28) {
+                nicknameDraft = input
+              }
+            },
+            placeholder = { Text(stringResource(id = R.string.nickname_dialog_hint)) },
+            singleLine = true,
+            trailingIcon = {
+              if (nicknameDraft.isNotEmpty()) {
+                IconButton(onClick = { nicknameDraft = "" }) {
+                  Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = stringResource(id = R.string.clear_all_cancel),
+                  )
+                }
+              }
+            },
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(
+              onDone = {
+                onSavePeerNickname(nicknameDraft)
+                showNicknameDialog = false
+              },
+            ),
+            modifier = Modifier.fillMaxWidth().testTag("peer_nickname_input"),
+          )
+        }
+      },
+      confirmButton = {
+        TextButton(
+          onClick = {
+            onSavePeerNickname(nicknameDraft)
+            showNicknameDialog = false
+          },
+          modifier = Modifier.testTag("save_nickname_button"),
+        ) {
+          Text(stringResource(id = R.string.nickname_save))
+        }
+      },
+      dismissButton = {
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+          if (peerNickname.isNotBlank() || nicknameDraft.isNotBlank()) {
+            TextButton(
+              onClick = {
+                onSavePeerNickname("")
+                showNicknameDialog = false
+              },
+              modifier = Modifier.testTag("reset_nickname_button"),
+            ) {
+              Text(stringResource(id = R.string.nickname_reset))
+            }
+          }
+          TextButton(onClick = { showNicknameDialog = false }) {
+            Text(stringResource(id = R.string.clear_all_cancel))
+          }
+        }
+      },
+    )
+  }
+
     if (showCameraCapture) {
       val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
         PackageManager.PERMISSION_GRANTED
@@ -1191,7 +1293,9 @@ fun ChatScreen(
 
 @Composable
 private fun PeerStatusStrip(
+  displayName: String,
   peerPresence: PeerPresence,
+  onEditNickname: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
   val statusText = when {
@@ -1207,15 +1311,26 @@ private fun PeerStatusStrip(
   }
 
   Row(
-    modifier = modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+    modifier =
+      modifier
+        .clickable(onClick = onEditNickname)
+        .padding(horizontal = 16.dp, vertical = 10.dp),
     verticalAlignment = Alignment.CenterVertically,
     horizontalArrangement = Arrangement.spacedBy(8.dp),
   ) {
     Text(
-      text = peerPresence.peerCode,
+      text = displayName,
       style = MaterialTheme.typography.labelMedium,
       fontWeight = FontWeight.SemiBold,
       color = MaterialTheme.colorScheme.primary,
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+    )
+    Icon(
+      imageVector = Icons.Rounded.Edit,
+      contentDescription = stringResource(id = R.string.cd_edit_nickname),
+      tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.72f),
+      modifier = Modifier.size(13.dp),
     )
     Box(
       modifier =
@@ -1239,6 +1354,8 @@ private fun PeerStatusStrip(
 private fun ChatMessageBubble(
   message: ChatMessage,
   isMine: Boolean,
+  peerCode: String,
+  peerDisplayName: String,
   replyMessage: ChatMessage?,
   mediaLoadState: MediaLoadState,
   ramBytes: ByteArray?,
@@ -1313,7 +1430,7 @@ private fun ChatMessageBubble(
               Spacer(modifier = Modifier.width(8.dp))
               Column {
                 Text(
-                  text = replyMessage.senderCode,
+                  text = if (replyMessage.senderCode == peerCode) peerDisplayName else replyMessage.senderCode,
                   style = MaterialTheme.typography.labelSmall,
                   color = MaterialTheme.colorScheme.primary,
                 )
