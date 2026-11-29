@@ -496,6 +496,32 @@ class SupabaseClient {
       }
     }
 
+  suspend fun markViewOnceOpened(messageId: String): Result<Unit> =
+    withContext(Dispatchers.IO) {
+      if (!isConfigured) return@withContext Result.failure(IllegalStateException("Supabase yapılandırılmadı"))
+      runCatching {
+        val body = buildJsonObject {
+          put("is_deleted", true)
+          put("ciphertext_b64", VIEW_ONCE_OPENED_MARKER)
+          put("iv_b64", "")
+          put("media_meta_enc_b64", JsonNull)
+          put("media_meta_iv_b64", JsonNull)
+          put("chunk_count", 0)
+        }
+        executeRest(
+          method = "PATCH",
+          path = "/rest/v1/shan_messages?id=eq.$messageId",
+          jsonBody = json.encodeToString(body),
+          prefer = "return=minimal",
+        )
+        executeRest(
+          method = "DELETE",
+          path = "/rest/v1/shan_media_chunks?message_id=eq.$messageId",
+        )
+        Unit
+      }
+    }
+
   suspend fun deleteAllMessages(): Result<Unit> =
     withContext(Dispatchers.IO) {
       if (!isConfigured) return@withContext Result.failure(IllegalStateException("Supabase yapılandırılmadı"))
@@ -614,6 +640,8 @@ class SupabaseClient {
   }
 
   companion object {
+    const val VIEW_ONCE_OPENED_MARKER = "VIEW_ONCE_OPENED"
+
     private val utcFormat = ThreadLocal.withInitial {
       SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
         timeZone = TimeZone.getTimeZone("UTC")

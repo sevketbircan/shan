@@ -90,12 +90,14 @@ private data class CapturedMediaPreview(
 @Composable
 fun CameraCaptureOverlay(
   hasAudioPermission: Boolean,
+  initialViewOnce: Boolean = false,
   onMediaCapturedAndSend: (
     bytes: ByteArray,
     fileName: String,
     mimeType: String,
     type: MessageType,
     durationSec: Int?,
+    isViewOnce: Boolean,
   ) -> Unit,
   onDismiss: () -> Unit,
 ) {
@@ -108,6 +110,7 @@ fun CameraCaptureOverlay(
   var isFlashOn by remember { mutableStateOf(false) }
   var isRecordingVideo by remember { mutableStateOf(false) }
   var isBusyCapturing by remember { mutableStateOf(false) }
+  var isViewOnce by remember(initialViewOnce) { mutableStateOf(initialViewOnce) }
   var recordingSeconds by remember { mutableIntStateOf(0) }
   var previewMedia by remember { mutableStateOf<CapturedMediaPreview?>(null) }
   var activeRecording by remember { mutableStateOf<Recording?>(null) }
@@ -429,43 +432,57 @@ fun CameraCaptureOverlay(
         }
       }
 
-      Row(
+      Column(
         modifier =
           Modifier
             .fillMaxWidth()
             .align(Alignment.BottomCenter)
-            .padding(horizontal = 20.dp, vertical = 28.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+            .padding(horizontal = 20.dp, vertical = 24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
       ) {
-        OutlinedButton(
-          onClick = {
-            currentPreview.bytes.fill(0)
-            previewMedia = null
-          },
-          colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
-          modifier = Modifier.weight(1f).height(50.dp),
+        ViewOnceTogglePill(
+          isSelected = isViewOnce,
+          onToggle = { isViewOnce = !isViewOnce },
+          modifier = Modifier.testTag("camera_view_once_toggle"),
+        )
+
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-          Icon(Icons.Rounded.Refresh, contentDescription = null)
-          Spacer(modifier = Modifier.width(6.dp))
-          Text(stringResource(id = R.string.camera_retake))
-        }
-        Button(
-          onClick = {
-            val captured = currentPreview
-            previewMedia = null
-            onMediaCapturedAndSend(
-              captured.bytes,
-              captured.fileName,
-              captured.mimeType,
-              captured.type,
-              captured.durationSec,
-            )
-          },
-          modifier = Modifier.weight(1f).height(50.dp).testTag("camera_confirm_send_button"),
-        ) {
-          Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null)
-          Spacer(modifier = Modifier.width(6.dp))
-          Text(stringResource(id = R.string.camera_send))
+          OutlinedButton(
+            onClick = {
+              currentPreview.bytes.fill(0)
+              previewMedia = null
+            },
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+            modifier = Modifier.weight(1f).height(50.dp),
+          ) {
+            Icon(Icons.Rounded.Refresh, contentDescription = null)
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(stringResource(id = R.string.camera_retake))
+          }
+          Button(
+            onClick = {
+              val captured = currentPreview
+              val sendViewOnce = isViewOnce
+              previewMedia = null
+              onMediaCapturedAndSend(
+                captured.bytes,
+                captured.fileName,
+                captured.mimeType,
+                captured.type,
+                captured.durationSec,
+                sendViewOnce,
+              )
+            },
+            modifier = Modifier.weight(1f).height(50.dp).testTag("camera_confirm_send_button"),
+          ) {
+            Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null)
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(stringResource(id = R.string.camera_send))
+          }
         }
       }
     }

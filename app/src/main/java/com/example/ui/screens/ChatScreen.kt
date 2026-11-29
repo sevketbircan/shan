@@ -80,6 +80,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
@@ -122,6 +123,7 @@ import com.example.data.InMemoryMediaVault
 import com.example.data.MediaLoadState
 import com.example.data.MessageType
 import com.example.data.PeerPresence
+import com.example.ui.PendingMediaDraft
 import com.example.ui.theme.ChatThemePreset
 import com.example.ui.theme.ChatWallpaperStyle
 import kotlinx.coroutines.delay
@@ -131,6 +133,12 @@ import java.util.Date
 import java.util.Locale
 
 private val QUICK_EMOJIS = listOf("❤️", "👍", "😂", "😮", "😢", "🔥")
+
+private data class ActiveMediaViewer(
+  val message: ChatMessage,
+  val bytes: ByteArray,
+  val isViewOnce: Boolean,
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -150,6 +158,7 @@ fun ChatScreen(
   wallpaperStyle: ChatWallpaperStyle = ChatWallpaperStyle.CLEAN,
   loveHeartsTrigger: Long = 0L,
   peerNickname: String = "",
+  pendingGalleryDraft: PendingMediaDraft? = null,
   isRealtimeConnected: Boolean,
   isSupabaseConfigured: Boolean,
   onComposerTextChange: (String) -> Unit,
@@ -162,13 +171,18 @@ fun ChatScreen(
   onToggleReaction: (ChatMessage, String) -> Unit,
   onRequestLoadMedia: (ChatMessage) -> Unit,
   onMediaSelected: (Uri) -> Unit,
+  onMediaSelectedWithOptions: (Uri, Boolean) -> Unit = { uri, _ -> onMediaSelected(uri) },
+  onConfirmGalleryDraft: (Boolean) -> Unit = {},
+  onDiscardGalleryDraft: () -> Unit = {},
+  onConsumeViewOnce: (ChatMessage) -> Unit = {},
   onSendCapturedMedia: (
     bytes: ByteArray,
     fileName: String,
     mimeType: String,
     type: MessageType,
     durationSec: Int?,
-  ) -> Unit = { _, _, _, _, _ -> },
+    isViewOnce: Boolean,
+  ) -> Unit = { _, _, _, _, _, _ -> },
   onShowMessageBanner: (String) -> Unit = {},
   onSystemPickerActiveChange: (Boolean) -> Unit,
   onStartCall: (Boolean) -> Unit,
@@ -192,6 +206,7 @@ fun ChatScreen(
   var showNicknameDialog by remember { mutableStateOf(false) }
   var showClearAllDialog by remember { mutableStateOf(false) }
   var showAttachmentSheet by remember { mutableStateOf(false) }
+  var attachViewOnceMode by remember { mutableStateOf(false) }
   var showCameraCapture by remember { mutableStateOf(false) }
   var isRecordingVoice by remember { mutableStateOf(false) }
   var voiceSlideCanceled by remember { mutableStateOf(false) }
@@ -200,13 +215,15 @@ fun ChatScreen(
   var isSearchOpen by remember { mutableStateOf(false) }
   var searchQuery by remember { mutableStateOf("") }
   var actionTargetMessage by remember { mutableStateOf<ChatMessage?>(null) }
-  var viewerMessage by remember { mutableStateOf<ChatMessage?>(null) }
+  var activeViewer by remember { mutableStateOf<ActiveMediaViewer?>(null) }
+  var pendingViewOnceMessageId by remember { mutableStateOf<String?>(null) }
   var pendingCallIsVideo by remember { mutableStateOf<Boolean?>(null) }
 
   val peerDisplayName = remember(peerNickname, peerPresence.peerCode, session.peerCode) {
     peerNickname.trim().ifEmpty { peerPresence.peerCode.ifEmpty { session.peerCode } }
   }
   val voiceTooShortMsg = stringResource(id = R.string.voice_too_short)
+  val viewOnceSenderBlockedMsg = stringResource(id = R.string.view_once_sender_blocked)
 
   DisposableEffect(voiceRecorder) {
     onDispose {
@@ -309,7 +326,27 @@ fun ChatScreen(
   ) { uri ->
     onSystemPickerActiveChange(false)
     if (uri != null) {
-      onMediaSelected(uri)
+      onMediaSelectedWithOptions(uri, attachViewOnceMode)
+    }
+  }
+
+  LaunchedEffect(pendingViewOnceMessageId, mediaStates, messages) {
+    val targetId = pendingViewOnceMessageId ?: return@LaunchedEffect
+    val msg = messages.firstOrNull { it.id == targetId }
+    val state = mediaStates[targetId]
+    if (msg == null || msg.isDeleted || msg.isViewOnceOpened) {
+      pendingViewOnceMessageId = null
+    } else if (state == MediaLoadState.ERROR) {
+      pendingViewOnceMessageId = null
+      onShowMessageBanner("Tek görüntülük medya yüklenemedi.")
+    } else {
+      val bytes = mediaVault.get(targetId)
+      if (bytes != null) {
+        val viewerCopy = bytes.copyOf()
+        pendingViewOnceMessageId = null
+        activeViewer = ActiveMediaViewer(message = msg, bytes = viewerCopy, isViewOnce = true)
+        onConsumeViewOnce(msg)
+      }
     }
   }
 
@@ -596,8 +633,8 @@ fun ChatScreen(
               val mediaLoadState = mediaStates[msg.id] ?: MediaLoadState.NOT_LOADED
               val ramBytes = mediaVault.get(msg.id)
 
-              if (msg.type != MessageType.TEXT && !msg.isDeleted && ramBytes == null &&
-                mediaLoadState == MediaLoadState.NOT_LOADED
+              if (msg.type != MessageType.TEXT && !msg.isDeleted && !msg.isViewOnce &&
+                ramBytes == null && mediaLoadState == MediaLoadState.NOT_LOADED
               ) {
                 LaunchedEffect(msg.id) {
                   onRequestLoadMedia(msg)
@@ -614,10 +651,33 @@ fun ChatScreen(
                 ramBytes = ramBytes,
                 onLongPress = { actionTargetMessage = msg },
                 onClickMedia = {
-                  if (ramBytes != null) {
-                    viewerMessage = msg
+                  if (msg.isViewOnce) {
+                    if (!msg.isDeleted && !msg.isViewOnceOpened) {
+                      if (isMine) {
+                        onShowMessageBanner(viewOnceSenderBlockedMsg)
+                      } else if (ramBytes != null) {
+                        val viewerCopy = ramBytes.copyOf()
+                        activeViewer = ActiveMediaViewer(
+                          message = msg,
+                          bytes = viewerCopy,
+                          isViewOnce = true,
+                        )
+                        onConsumeViewOnce(msg)
+                      } else {
+                        pendingViewOnceMessageId = msg.id
+                        onRequestLoadMedia(msg)
+                      }
+                    }
                   } else {
-                    onRequestLoadMedia(msg)
+                    if (ramBytes != null) {
+                      activeViewer = ActiveMediaViewer(
+                        message = msg,
+                        bytes = ramBytes,
+                        isViewOnce = false,
+                      )
+                    } else {
+                      onRequestLoadMedia(msg)
+                    }
                   }
                 },
                 onClickReplyPreview = { targetId ->
@@ -688,7 +748,13 @@ fun ChatScreen(
       AnimatedVisibility(visible = replyTarget != null || editTarget != null) {
         val label = if (editTarget != null) "Mesajı düzenle" else "Yanıtlanıyor"
         val preview = (editTarget ?: replyTarget)?.let {
-          if (it.isDeleted) "Silinmiş mesaj" else it.text
+          when {
+            it.isViewOnceOpened -> stringResource(id = R.string.view_once_opened)
+            it.isDeleted -> "Silinmiş mesaj"
+            it.isViewOnce && it.type == MessageType.VIDEO -> "Tek görüntülük video"
+            it.isViewOnce -> "Tek görüntülük fotoğraf"
+            else -> it.text
+          }
         }.orEmpty()
 
         Surface(
@@ -937,6 +1003,7 @@ fun ChatScreen(
                               "audio/mp4",
                               MessageType.AUDIO,
                               durSec,
+                              false,
                             )
                           } else {
                             onShowMessageBanner(voiceTooShortMsg)
@@ -1038,31 +1105,34 @@ fun ChatScreen(
     }
   }
 
-  // RAM-only Media Viewer Dialogs
-  val viewing = viewerMessage
-  if (viewing != null) {
-    val bytes = mediaVault.get(viewing.id)
-    if (bytes != null) {
-      when (viewing.type) {
-        MessageType.IMAGE -> InRamImageViewerDialog(
-          bytes = bytes,
-          title = viewing.mediaMeta?.fileName ?: "Görsel",
-          onDismiss = { viewerMessage = null },
-        )
-        MessageType.VIDEO -> InRamVideoViewerDialog(
-          bytes = bytes,
-          title = viewing.mediaMeta?.fileName ?: "Video",
-          onDismiss = { viewerMessage = null },
-        )
-        MessageType.FILE -> InRamFilePreviewDialog(
-          message = viewing,
-          bytes = bytes,
-          onDismiss = { viewerMessage = null },
-        )
-        MessageType.TEXT, MessageType.AUDIO -> viewerMessage = null
+  // RAM-only Media Viewer Dialogs (also handles View-Once with immediate memory wipe on close)
+  val currentViewer = activeViewer
+  if (currentViewer != null) {
+    val dismissViewer = {
+      if (currentViewer.isViewOnce) {
+        currentViewer.bytes.fill(0)
       }
-    } else {
-      viewerMessage = null
+      activeViewer = null
+    }
+    when (currentViewer.message.type) {
+      MessageType.IMAGE -> InRamImageViewerDialog(
+        bytes = currentViewer.bytes,
+        title = currentViewer.message.mediaMeta?.fileName ?: "Görsel",
+        isViewOnce = currentViewer.isViewOnce,
+        onDismiss = dismissViewer,
+      )
+      MessageType.VIDEO -> InRamVideoViewerDialog(
+        bytes = currentViewer.bytes,
+        title = currentViewer.message.mediaMeta?.fileName ?: "Video",
+        isViewOnce = currentViewer.isViewOnce,
+        onDismiss = dismissViewer,
+      )
+      MessageType.FILE -> InRamFilePreviewDialog(
+        message = currentViewer.message,
+        bytes = currentViewer.bytes,
+        onDismiss = dismissViewer,
+      )
+      MessageType.TEXT, MessageType.AUDIO -> dismissViewer()
     }
   }
 
@@ -1079,62 +1149,110 @@ fun ChatScreen(
 
   if (showAttachmentSheet) {
     ModalBottomSheet(onDismissRequest = { showAttachmentSheet = false }) {
-      Row(
-        modifier =
-          Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 24.dp)
-            .padding(top = 8.dp, bottom = 32.dp),
-        horizontalArrangement = Arrangement.SpaceEvenly,
+      Column(
+        modifier = Modifier.fillMaxWidth().padding(bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
       ) {
-        AttachmentOptionItem(
-          icon = Icons.Rounded.Image,
-          label = "Galeri",
-          containerColor = Color(0xFF8B5CF6),
-          onClick = {
-            showAttachmentSheet = false
-            onSystemPickerActiveChange(true)
-            photoPickerLauncher.launch(
-              PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
+        Surface(
+          shape = RoundedCornerShape(16.dp),
+          color =
+            if (attachViewOnceMode) MaterialTheme.colorScheme.primaryContainer
+            else MaterialTheme.colorScheme.surfaceContainerHigh,
+          modifier =
+            Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 20.dp)
+              .clip(RoundedCornerShape(16.dp))
+              .clickable { attachViewOnceMode = !attachViewOnceMode }
+              .testTag("attachment_view_once_switch"),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+          ) {
+            ViewOnceCircleBadge(
+              isOpened = false,
+              tint =
+                if (attachViewOnceMode) MaterialTheme.colorScheme.onPrimaryContainer
+                else MaterialTheme.colorScheme.primary,
             )
-          },
-          modifier = Modifier.testTag("pick_media_button"),
-        )
-        AttachmentOptionItem(
-          icon = Icons.Rounded.PhotoCamera,
-          label = "Kamera",
-          containerColor = Color(0xFFEC4899),
-          onClick = {
-            showAttachmentSheet = false
-            val camOk = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
-              PackageManager.PERMISSION_GRANTED
-            val micOk = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-              PackageManager.PERMISSION_GRANTED
-            if (camOk) {
-              showCameraCapture = true
-            } else {
-              onSystemPickerActiveChange(true)
-              val perms = if (micOk) {
-                arrayOf(Manifest.permission.CAMERA)
-              } else {
-                arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
-              }
-              cameraCapturePermissionLauncher.launch(perms)
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = stringResource(id = R.string.view_once_sheet_label),
+                style = MaterialTheme.typography.titleSmall,
+                color =
+                  if (attachViewOnceMode) MaterialTheme.colorScheme.onPrimaryContainer
+                  else MaterialTheme.colorScheme.onSurface,
+              )
+              Text(
+                text = stringResource(id = R.string.view_once_sheet_desc),
+                style = MaterialTheme.typography.bodySmall,
+                color =
+                  if (attachViewOnceMode) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                  else MaterialTheme.colorScheme.onSurfaceVariant,
+              )
             }
-          },
-          modifier = Modifier.testTag("sheet_camera_button"),
-        )
-        AttachmentOptionItem(
-          icon = Icons.Rounded.Description,
-          label = "Belge",
-          containerColor = Color(0xFF0EA5E9),
-          onClick = {
-            showAttachmentSheet = false
-            onSystemPickerActiveChange(true)
-            documentPickerLauncher.launch(arrayOf("*/*"))
-          },
-          modifier = Modifier.testTag("pick_file_button"),
-        )
+            Switch(
+              checked = attachViewOnceMode,
+              onCheckedChange = { attachViewOnceMode = it },
+            )
+          }
+        }
+
+        Row(
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 6.dp),
+          horizontalArrangement = Arrangement.SpaceEvenly,
+        ) {
+          AttachmentOptionItem(
+            icon = Icons.Rounded.Image,
+            label = "Galeri",
+            containerColor = Color(0xFF8B5CF6),
+            onClick = {
+              showAttachmentSheet = false
+              onSystemPickerActiveChange(true)
+              photoPickerLauncher.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
+              )
+            },
+            modifier = Modifier.testTag("pick_media_button"),
+          )
+          AttachmentOptionItem(
+            icon = Icons.Rounded.PhotoCamera,
+            label = "Kamera",
+            containerColor = Color(0xFFEC4899),
+            onClick = {
+              showAttachmentSheet = false
+              val camOk = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+              val micOk = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+              if (camOk) {
+                showCameraCapture = true
+              } else {
+                onSystemPickerActiveChange(true)
+                val perms = if (micOk) {
+                  arrayOf(Manifest.permission.CAMERA)
+                } else {
+                  arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
+                }
+                cameraCapturePermissionLauncher.launch(perms)
+              }
+            },
+            modifier = Modifier.testTag("sheet_camera_button"),
+          )
+          AttachmentOptionItem(
+            icon = Icons.Rounded.Description,
+            label = "Belge",
+            containerColor = Color(0xFF0EA5E9),
+            onClick = {
+              showAttachmentSheet = false
+              onSystemPickerActiveChange(true)
+              documentPickerLauncher.launch(arrayOf("*/*"))
+            },
+            modifier = Modifier.testTag("pick_file_button"),
+          )
+        }
       }
     }
   }
@@ -1276,11 +1394,25 @@ fun ChatScreen(
       BackHandler { showCameraCapture = false }
       CameraCaptureOverlay(
         hasAudioPermission = hasMic,
-        onMediaCapturedAndSend = { bytes, fileName, mimeType, type, durationSec ->
+        initialViewOnce = attachViewOnceMode,
+        onMediaCapturedAndSend = { bytes, fileName, mimeType, type, durationSec, isViewOnce ->
           showCameraCapture = false
-          onSendCapturedMedia(bytes, fileName, mimeType, type, durationSec)
+          attachViewOnceMode = false
+          onSendCapturedMedia(bytes, fileName, mimeType, type, durationSec, isViewOnce)
         },
         onDismiss = { showCameraCapture = false },
+      )
+    }
+
+    if (pendingGalleryDraft != null) {
+      BackHandler { onDiscardGalleryDraft() }
+      GalleryMediaPreviewOverlay(
+        draft = pendingGalleryDraft,
+        onSend = { isViewOnce ->
+          attachViewOnceMode = false
+          onConfirmGalleryDraft(isViewOnce)
+        },
+        onCancel = onDiscardGalleryDraft,
       )
     }
 
@@ -1435,7 +1567,13 @@ private fun ChatMessageBubble(
                   color = MaterialTheme.colorScheme.primary,
                 )
                 Text(
-                  text = if (replyMessage.isDeleted) "Silinmiş mesaj" else replyMessage.text,
+                  text = when {
+                    replyMessage.isViewOnceOpened -> stringResource(id = R.string.view_once_opened)
+                    replyMessage.isDeleted -> "Silinmiş mesaj"
+                    replyMessage.isViewOnce && replyMessage.type == MessageType.VIDEO -> "Tek görüntülük video"
+                    replyMessage.isViewOnce -> "Tek görüntülük fotoğraf"
+                    else -> replyMessage.text
+                  },
                   style = MaterialTheme.typography.bodySmall,
                   maxLines = 1,
                   overflow = TextOverflow.Ellipsis,
@@ -1445,11 +1583,19 @@ private fun ChatMessageBubble(
           }
         }
 
-        if (message.isDeleted) {
+        if (message.isViewOnceOpened) {
+          ViewOnceOpenedCard(isVideo = message.type == MessageType.VIDEO)
+        } else if (message.isDeleted) {
           Text(
             text = stringResource(id = R.string.message_deleted),
             style = MaterialTheme.typography.bodyMedium.copy(fontStyle = FontStyle.Italic),
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        } else if (message.isViewOnce && (message.type == MessageType.IMAGE || message.type == MessageType.VIDEO)) {
+          ViewOnceSealedCard(
+            isVideo = message.type == MessageType.VIDEO,
+            isMine = isMine,
+            loadState = mediaLoadState,
           )
         } else {
           when (message.type) {
@@ -1670,6 +1816,113 @@ private fun AttachmentOptionItem(
       text = label,
       style = MaterialTheme.typography.labelMedium,
       color = MaterialTheme.colorScheme.onSurface,
+    )
+  }
+}
+
+@Composable
+private fun ViewOnceCircleBadge(
+  isOpened: Boolean,
+  tint: Color,
+) {
+  Box(
+    modifier =
+      Modifier
+        .size(28.dp)
+        .clip(CircleShape)
+        .background(if (isOpened) Color.Transparent else tint.copy(alpha = 0.14f))
+        .border(
+          width = 1.6.dp,
+          color = if (isOpened) tint.copy(alpha = 0.45f) else tint,
+          shape = CircleShape,
+        ),
+    contentAlignment = Alignment.Center,
+  ) {
+    Text(
+      text = if (isOpened) "✓" else "1",
+      style = MaterialTheme.typography.labelMedium,
+      fontWeight = FontWeight.Bold,
+      color = if (isOpened) tint.copy(alpha = 0.65f) else tint,
+    )
+  }
+}
+
+@Composable
+private fun ViewOnceSealedCard(
+  isVideo: Boolean,
+  isMine: Boolean,
+  loadState: MediaLoadState,
+) {
+  val accent = MaterialTheme.colorScheme.primary
+  Row(
+    modifier =
+      Modifier
+        .fillMaxWidth()
+        .clip(RoundedCornerShape(12.dp))
+        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.38f))
+        .padding(horizontal = 12.dp, vertical = 10.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(10.dp),
+  ) {
+    if (!isMine && loadState == MediaLoadState.LOADING) {
+      CircularProgressIndicator(modifier = Modifier.size(26.dp), strokeWidth = 2.2.dp)
+    } else {
+      ViewOnceCircleBadge(isOpened = false, tint = accent)
+    }
+    Column(modifier = Modifier.weight(1f)) {
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        Icon(
+          imageVector = if (isVideo) Icons.Rounded.Videocam else Icons.Rounded.PhotoCamera,
+          contentDescription = null,
+          tint = accent,
+          modifier = Modifier.size(16.dp),
+        )
+        Text(
+          text = stringResource(id = if (isVideo) R.string.view_once_video else R.string.view_once_photo),
+          style = MaterialTheme.typography.bodyMedium,
+          fontWeight = FontWeight.SemiBold,
+          color = MaterialTheme.colorScheme.onSurface,
+        )
+      }
+      Text(
+        text = when {
+          isMine -> stringResource(id = R.string.view_once_sent)
+          loadState == MediaLoadState.LOADING -> stringResource(id = R.string.view_once_loading)
+          loadState == MediaLoadState.ERROR -> "Yüklenemedi • Tekrar dene"
+          else -> stringResource(id = R.string.view_once_tap_to_view)
+        },
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+    }
+  }
+}
+
+@Composable
+private fun ViewOnceOpenedCard(isVideo: Boolean) {
+  val muted = MaterialTheme.colorScheme.onSurfaceVariant
+  Row(
+    modifier =
+      Modifier
+        .clip(RoundedCornerShape(10.dp))
+        .padding(vertical = 2.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(8.dp),
+  ) {
+    ViewOnceCircleBadge(isOpened = true, tint = muted)
+    Icon(
+      imageVector = if (isVideo) Icons.Rounded.Videocam else Icons.Rounded.PhotoCamera,
+      contentDescription = null,
+      tint = muted.copy(alpha = 0.7f),
+      modifier = Modifier.size(15.dp),
+    )
+    Text(
+      text = stringResource(id = R.string.view_once_opened),
+      style = MaterialTheme.typography.bodyMedium.copy(fontStyle = FontStyle.Italic),
+      color = muted,
     )
   }
 }

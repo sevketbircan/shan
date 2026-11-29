@@ -24,6 +24,7 @@ data class MediaMetadata(
   val totalChunks: Int,
   val mediaKeyB64: String,
   val durationSec: Int? = null,
+  val isViewOnce: Boolean = false,
 )
 
 @Serializable
@@ -100,12 +101,16 @@ data class ChatMessage(
   val replyToId: String? = null,
   val editedAtMillis: Long? = null,
   val isDeleted: Boolean = false,
+  val isViewOnceOpened: Boolean = false,
   val reactions: Map<String, String> = emptyMap(),
   val mediaMeta: MediaMetadata? = null,
   val createdAtMillis: Long,
   val expiresAtMillis: Long,
   val isLocalPending: Boolean = false,
-)
+) {
+  val isViewOnce: Boolean
+    get() = mediaMeta?.isViewOnce == true || isViewOnceOpened
+}
 
 data class PeerPresence(
   val peerCode: String,

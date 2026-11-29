@@ -60,6 +60,14 @@ enum class AppStage {
   CHAT,
 }
 
+data class PendingMediaDraft(
+  val bytes: ByteArray,
+  val fileName: String,
+  val mimeType: String,
+  val type: MessageType,
+  val initialViewOnce: Boolean = false,
+)
+
 class ShanViewModel(application: Application) : AndroidViewModel(application) {
   private val json = Json {
     ignoreUnknownKeys = true
@@ -133,6 +141,9 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
 
   private val _loveHeartsTrigger = MutableStateFlow(0L)
   val loveHeartsTrigger: StateFlow<Long> = _loveHeartsTrigger.asStateFlow()
+
+  private val _pendingMediaDraft = MutableStateFlow<PendingMediaDraft?>(null)
+  val pendingMediaDraft: StateFlow<PendingMediaDraft?> = _pendingMediaDraft.asStateFlow()
 
   val isRealtimeConnected: StateFlow<Boolean> = supabase.isRealtimeConnected
   val isSupabaseConfigured: Boolean
@@ -368,6 +379,8 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
     _statusBanner.value = null
     _activeSession.value = null
     _peerNickname.value = ""
+    _pendingMediaDraft.value?.bytes?.fill(0)
+    _pendingMediaDraft.value = null
     _loveHeartsTrigger.value = 0L
     seenSignalIds.clear()
     _stage.value = AppStage.LOGIN
@@ -460,6 +473,10 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
           is RealtimeEvent.MessageUpserted -> {
             val msg = decryptSupabaseMessage(session, event.message) ?: return@collect
             if (msg.expiresAtMillis <= System.currentTimeMillis()) return@collect
+            if (msg.isDeleted) {
+              mediaVault.remove(msg.id)
+              _mediaStates.update { it - msg.id }
+            }
             _messages.update { current ->
               val idx = current.indexOfFirst { it.id == msg.id }
               if (idx >= 0) {
@@ -748,11 +765,8 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
-  fun sendMediaFromUri(uri: Uri) {
+  fun handlePickedMediaUri(uri: Uri, preferViewOnce: Boolean = false) {
     val session = _activeSession.value ?: return
-    val replyId = _replyTarget.value?.id
-    _replyTarget.value = null
-
     viewModelScope.launch(Dispatchers.IO) {
       val resolver = getApplication<Application>().contentResolver
       val mimeType = resolver.getType(uri) ?: "application/octet-stream"
@@ -765,6 +779,11 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
         _statusBanner.value = "Dosya okunamadı."
         return@launch
       }
+      if (rawBytes.size > MAX_MEDIA_BYTES) {
+        rawBytes.fill(0)
+        _statusBanner.value = "Dosya boyutu 25 MB sınırını aşıyor."
+        return@launch
+      }
 
       val msgType = when {
         mimeType.startsWith("image/") -> MessageType.IMAGE
@@ -773,16 +792,48 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
         else -> MessageType.FILE
       }
 
-      encryptAndUploadMediaBytes(
-        session = session,
-        rawBytes = rawBytes,
-        fileName = fileName,
-        mimeType = mimeType,
-        msgType = msgType,
-        replyId = replyId,
-        durationSec = null,
-      )
+      if (msgType == MessageType.IMAGE || msgType == MessageType.VIDEO) {
+        _pendingMediaDraft.value?.bytes?.fill(0)
+        _pendingMediaDraft.value = PendingMediaDraft(
+          bytes = rawBytes,
+          fileName = fileName,
+          mimeType = mimeType,
+          type = msgType,
+          initialViewOnce = preferViewOnce,
+        )
+      } else {
+        val replyId = _replyTarget.value?.id
+        _replyTarget.value = null
+        encryptAndUploadMediaBytes(
+          session = session,
+          rawBytes = rawBytes,
+          fileName = fileName,
+          mimeType = mimeType,
+          msgType = msgType,
+          replyId = replyId,
+          durationSec = null,
+          isViewOnce = false,
+        )
+      }
     }
+  }
+
+  fun confirmPendingMediaDraft(isViewOnce: Boolean) {
+    val draft = _pendingMediaDraft.value ?: return
+    _pendingMediaDraft.value = null
+    sendCapturedMediaBytes(
+      rawBytes = draft.bytes,
+      fileName = draft.fileName,
+      mimeType = draft.mimeType,
+      msgType = draft.type,
+      durationSec = null,
+      isViewOnce = isViewOnce,
+    )
+  }
+
+  fun discardPendingMediaDraft() {
+    _pendingMediaDraft.value?.bytes?.fill(0)
+    _pendingMediaDraft.value = null
   }
 
   fun sendCapturedMediaBytes(
@@ -791,6 +842,7 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
     mimeType: String,
     msgType: MessageType,
     durationSec: Int? = null,
+    isViewOnce: Boolean = false,
   ) {
     val session = _activeSession.value ?: return
     val replyId = _replyTarget.value?.id
@@ -805,7 +857,34 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
         msgType = msgType,
         replyId = replyId,
         durationSec = durationSec,
+        isViewOnce = isViewOnce,
       )
+    }
+  }
+
+  fun consumeViewOnceMedia(message: ChatMessage) {
+    val session = _activeSession.value ?: return
+    if (!message.isViewOnce || message.isDeleted) return
+    if (message.senderCode == session.userCode) return
+
+    mediaVault.remove(message.id)
+    _mediaStates.update { it - message.id }
+    _messages.update { list ->
+      list.map {
+        if (it.id == message.id) {
+          it.copy(
+            isDeleted = true,
+            isViewOnceOpened = true,
+            text = "",
+            mediaMeta = null,
+          )
+        } else {
+          it
+        }
+      }
+    }
+    viewModelScope.launch(Dispatchers.IO) {
+      supabase.markViewOnceOpened(message.id)
     }
   }
 
@@ -827,6 +906,7 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
     msgType: MessageType,
     replyId: String?,
     durationSec: Int?,
+    isViewOnce: Boolean = false,
   ) {
     if (rawBytes.isEmpty()) {
       _statusBanner.value = "Medya verisi boş."
@@ -838,6 +918,7 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
       return
     }
 
+    val effectiveViewOnce = isViewOnce && (msgType == MessageType.IMAGE || msgType == MessageType.VIDEO)
     val messageId = UUID.randomUUID().toString()
     val now = System.currentTimeMillis()
     val expires = now + TWENTY_FOUR_HOURS_MS
@@ -852,11 +933,14 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
       totalChunks = totalChunks,
       mediaKeyB64 = Base64Codec.encode(mediaKey),
       durationSec = durationSec,
+      isViewOnce = effectiveViewOnce,
     )
 
-    // Store exclusively in RAM vault for immediate sender display
-    mediaVault.put(messageId, rawBytes)
-    _mediaStates.update { it + (messageId to MediaLoadState.READY) }
+    if (!effectiveViewOnce) {
+      // Store exclusively in RAM vault for immediate sender display
+      mediaVault.put(messageId, rawBytes)
+      _mediaStates.update { it + (messageId to MediaLoadState.READY) }
+    }
 
     val localMsg = ChatMessage(
       id = messageId,
@@ -891,6 +975,9 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
       )
     }
     mediaKey.fill(0)
+    if (effectiveViewOnce) {
+      rawBytes.fill(0)
+    }
 
     val aad = "${session.userCode}|${session.peerCode}|$messageId"
     val captionEnvelope = ShanCrypto.encryptWithSharedSecret(
@@ -1157,6 +1244,7 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
     val type = MessageType.fromWire(row.messageType)
 
     if (row.isDeleted) {
+      val wasViewOnceOpened = row.ciphertextB64 == SupabaseClient.VIEW_ONCE_OPENED_MARKER
       return ChatMessage(
         id = row.id,
         senderCode = row.senderCode,
@@ -1166,6 +1254,7 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
         replyToId = row.replyToId,
         editedAtMillis = edited,
         isDeleted = true,
+        isViewOnceOpened = wasViewOnceOpened,
         reactions = row.reactions,
         createdAtMillis = created,
         expiresAtMillis = expires,

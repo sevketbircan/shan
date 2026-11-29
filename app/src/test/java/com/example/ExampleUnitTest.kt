@@ -131,5 +131,22 @@ class ExampleUnitTest {
     val decoded = Json.decodeFromString<MediaMetadata>(encoded)
     assertEquals(14, decoded.durationSec)
     assertEquals("audio/mp4", decoded.mimeType)
+    assertEquals(false, decoded.isViewOnce)
+  }
+
+  @Test
+  fun `view once photo and video metadata flag roundtrips via json`() {
+    val meta = MediaMetadata(
+      fileName = "gizli_foto.jpg",
+      mimeType = "image/jpeg",
+      sizeBytes = 102400L,
+      totalChunks = 1,
+      mediaKeyB64 = "xyz789==",
+      isViewOnce = true,
+    )
+    val encoded = Json.encodeToString(meta)
+    val decoded = Json.decodeFromString<MediaMetadata>(encoded)
+    assertTrue(decoded.isViewOnce)
+    assertEquals("gizli_foto.jpg", decoded.fileName)
   }
 }
