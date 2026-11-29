@@ -37,6 +37,7 @@ fun ShanApp(viewModel: ShanViewModel) {
   val callState by viewModel.callState.collectAsStateWithLifecycle()
   val isRealtimeConnected by viewModel.isRealtimeConnected.collectAsStateWithLifecycle()
   val loveHeartsTrigger by viewModel.loveHeartsTrigger.collectAsStateWithLifecycle()
+  val peerNickname by viewModel.peerNickname.collectAsStateWithLifecycle()
 
   // Lock session cleanly if user presses back on Chat/Matrix screen
   BackHandler(enabled = stage == AppStage.CHAT || stage == AppStage.MATRIX_BOOT) {
@@ -96,6 +97,7 @@ fun ShanApp(viewModel: ShanViewModel) {
                 chatTheme = chatTheme,
                 wallpaperStyle = wallpaperStyle,
                 loveHeartsTrigger = loveHeartsTrigger,
+                peerNickname = peerNickname,
                 isRealtimeConnected = isRealtimeConnected,
                 isSupabaseConfigured = viewModel.isSupabaseConfigured,
                 onComposerTextChange = viewModel::onComposerTextChanged,
@@ -115,6 +117,7 @@ fun ShanApp(viewModel: ShanViewModel) {
                 onToggleTheme = viewModel::toggleTheme,
                 onSelectChatTheme = viewModel::setChatTheme,
                 onSelectWallpaperStyle = viewModel::setWallpaperStyle,
+                onSavePeerNickname = viewModel::setPeerNickname,
                 onClearAllMessages = viewModel::clearAllMessages,
                 onLockSession = viewModel::lockSession,
               )
@@ -127,6 +130,7 @@ fun ShanApp(viewModel: ShanViewModel) {
         CallOverlayScreen(
           callState = callState,
           webRtcManager = viewModel.webRtcManager,
+          peerDisplayName = peerNickname.trim().ifEmpty { callState.peerCode },
           onAcceptCall = viewModel::acceptIncomingCall,
           onRejectOrHangup = viewModel::rejectOrHangupCall,
           onToggleMic = viewModel::toggleMicMute,
