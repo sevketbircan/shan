@@ -140,6 +140,8 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
   private var typingDebounceJob: Job? = null
   private var peerTypingTimeoutJob: Job? = null
   private var lastSentTyping = false
+  private var lastLocalTypingPulseMs = 0L
+  private var lastPeerTypingBroadcastMs = 0L
   private var seenSignalIds = mutableSetOf<String>()
 
   private val callTransport = object : CallSignalTransport {
@@ -307,6 +309,8 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
     peerTypingTimeoutJob?.cancel()
     peerTypingTimeoutJob = null
     lastSentTyping = false
+    lastLocalTypingPulseMs = 0L
+    lastPeerTypingBroadcastMs = 0L
 
     if (_callState.value.isOngoing) {
       rejectOrHangupCall()
@@ -472,7 +476,9 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
 
   private fun applyPeerUserRow(session: ActiveSession, row: SupabaseUserRow) {
     runCatching { session.updatePeerPublicKey(row.publicKeyB64) }
-    val typingToMe = row.typingTo == session.userCode
+    val dbTypingToMe = row.typingTo == session.userCode
+    val recentWsTyping = (System.currentTimeMillis() - lastPeerTypingBroadcastMs) < 3_500L
+    val typingToMe = dbTypingToMe || recentWsTyping
     val lastSeen = row.lastSeenAt?.let { SupabaseClient.parseIsoMillis(it) }
     _peerPresence.update {
       it.copy(
@@ -482,24 +488,28 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
         isTypingToMe = typingToMe,
       )
     }
-    if (typingToMe) {
+    if (dbTypingToMe) {
       schedulePeerTypingTimeout()
     }
   }
 
   private fun setPeerTypingState(isTyping: Boolean) {
-    _peerPresence.update { it.copy(isTypingToMe = isTyping) }
     if (isTyping) {
+      lastPeerTypingBroadcastMs = System.currentTimeMillis()
+      _peerPresence.update { it.copy(isTypingToMe = true) }
       schedulePeerTypingTimeout()
     } else {
+      lastPeerTypingBroadcastMs = 0L
       peerTypingTimeoutJob?.cancel()
+      _peerPresence.update { it.copy(isTypingToMe = false) }
     }
   }
 
   private fun schedulePeerTypingTimeout() {
     peerTypingTimeoutJob?.cancel()
     peerTypingTimeoutJob = viewModelScope.launch {
-      delay(4_000)
+      delay(4_500)
+      lastPeerTypingBroadcastMs = 0L
       _peerPresence.update { it.copy(isTypingToMe = false) }
     }
   }
@@ -508,21 +518,29 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
     _composerText.value = text
     val session = _activeSession.value ?: return
     val isTyping = text.isNotBlank()
+    val now = System.currentTimeMillis()
 
-    if (isTyping && !lastSentTyping) {
-      lastSentTyping = true
-      supabase.broadcastTyping(session.userCode, true)
-      viewModelScope.launch {
-        supabase.updateTypingStatus(session.userCode, session.peerCode)
+    if (isTyping) {
+      if (!lastSentTyping) {
+        lastSentTyping = true
+        lastLocalTypingPulseMs = now
+        supabase.broadcastTyping(session.userCode, true)
+        viewModelScope.launch {
+          supabase.updateTypingStatus(session.userCode, session.peerCode)
+        }
+      } else if (now - lastLocalTypingPulseMs >= 1_800L) {
+        // Re-broadcast live typing heartbeat so peer's timeout never expires while typing continues
+        lastLocalTypingPulseMs = now
+        supabase.broadcastTyping(session.userCode, true)
       }
-    } else if (!isTyping && lastSentTyping) {
+    } else if (lastSentTyping) {
       stopLocalTyping(session)
     }
 
     typingDebounceJob?.cancel()
     if (isTyping) {
       typingDebounceJob = viewModelScope.launch {
-        delay(2_500)
+        delay(3_000)
         stopLocalTyping(session)
       }
     }
@@ -531,6 +549,7 @@ class ShanViewModel(application: Application) : AndroidViewModel(application) {
   private fun stopLocalTyping(session: ActiveSession) {
     if (!lastSentTyping) return
     lastSentTyping = false
+    lastLocalTypingPulseMs = 0L
     supabase.broadcastTyping(session.userCode, false)
     viewModelScope.launch {
       supabase.updateTypingStatus(session.userCode, null)
