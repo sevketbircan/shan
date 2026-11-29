@@ -67,6 +67,7 @@ import org.webrtc.SurfaceViewRenderer
 fun CallOverlayScreen(
   callState: CallUiState,
   webRtcManager: WebRtcCallManager,
+  peerDisplayName: String = callState.peerCode,
   onAcceptCall: () -> Unit,
   onRejectOrHangup: () -> Unit,
   onToggleMic: () -> Unit,
@@ -198,7 +199,7 @@ fun CallOverlayScreen(
       Spacer(modifier = Modifier.height(18.dp))
 
       Text(
-        text = callState.peerCode,
+        text = peerDisplayName.ifBlank { callState.peerCode },
         style = MaterialTheme.typography.headlineMedium,
         color = Color.White,
       )
