@@ -22,6 +22,13 @@
     <string name="theme_wallpaper_label">Arka Plan Deseni</string>
     <string name="cd_scroll_bottom">En alta in</string>
     <string name="menu_lock_session">Oturumu Kilitle</string>
+    <string name="menu_peer_nickname">Karşı Taraf Rumuzu</string>
+    <string name="nickname_dialog_title">Rumuz Belirle</string>
+    <string name="nickname_dialog_hint">Yeni rumuz yazın</string>
+    <string name="nickname_dialog_helper">Bu değişiklik yalnızca sizin cihazınızda saklanır; karşı taraf bu rumuzu görmez.</string>
+    <string name="nickname_save">Kaydet</string>
+    <string name="nickname_reset">Kodu Kullan</string>
+    <string name="cd_edit_nickname">Rumuzu düzenle</string>
     <string name="menu_clear_all_messages">Tüm Konuşmaları Sil</string>
     <string name="clear_all_dialog_title">Tüm Konuşmalar Silinsin mi?</string>
     <string name="clear_all_dialog_body">Bu işlem tüm sohbet geçmişini ve şifreli medyaları her iki kullanıcı için kalıcı olarak silecektir.</string>
